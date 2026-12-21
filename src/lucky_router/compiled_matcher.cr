@@ -128,21 +128,31 @@ class LuckyRouter::CompiledMatcher(T)
   {% end %}
 
   # For tables of /:capture/literal/... routes, the method and the entire
-  # suffix identify the winner. One 16-byte mask locates the end of the
+  # suffix identify the winner. A slash mask locates the end of the
   # capture. The remaining slashes are part of the key.
   private class SuffixIndex(T)
-    MAX_PATH = 16
+    MAX_PATH = {{ flag?(:x86_64) ? 32 : 16 }}
 
     def self.build(routes : Array(ShapeIndex::Route(T)), skip_static : Bool) : self?
       entries = Hash(String, Hash(String, Tuple(String, T))).new
+      single_segment_only = false
+      has_static = false
       routes.each do |route|
         # Exact static hits have already returned before this lookup.
-        next if skip_static && route.static?
-        return if route.glob || route.depth < 3 || route.captures.size != 1
-        return unless route.parts[0] == "" && route.parts[1].nil? && route.indexable?
-        # We strip one trailing delimiter. A final empty literal would
-        # require one, so leave that table to the normal shape lookup.
-        return if route.parts.last == ""
+        if skip_static && route.static?
+          has_static = true
+          next
+        end
+        unless literal_suffix?(route)
+          {% if flag?(:x86_64) %}
+            # A route requiring another segment cannot compete for /:id/foo.
+            if route.depth > 3 || (route.glob && route.depth == 3)
+              single_segment_only = true
+              next
+            end
+          {% end %}
+          return
+        end
 
         # Removing the capture leaves the slash that starts the suffix.
         # At least the initial slash precedes it, even for an empty value.
@@ -152,28 +162,57 @@ class LuckyRouter::CompiledMatcher(T)
         # Routes are in trie priority order. Keep the first capture name.
         paths[key] ||= {route.captures.first[1][0], route.payload}
       end
-      new(StaticIndex(Tuple(String, T)).new(entries)) unless entries.empty?
+      if single_segment_only
+        # Longer suffixes go through the shape tables in mixed snapshots.
+        entries.each_value { |paths| paths.reject! { |key, _| key.index('/', 1) } }
+        entries.reject! { |_, paths| paths.empty? }
+      end
+      new(StaticIndex(Tuple(String, T)).new(entries), single_segment_only, has_static) unless entries.empty?
     end
 
-    def initialize(@table : StaticIndex(Tuple(String, T)))
+    # We strip one trailing delimiter. A final empty literal would require one.
+    private def self.literal_suffix?(route) : Bool
+      !route.glob && route.depth >= 3 && route.captures.size == 1 &&
+        route.parts[0] == "" && route.parts[1].nil? && route.parts.last != "" && route.indexable?
+    end
+
+    def initialize(@table : StaticIndex(Tuple(String, T)), @single_segment_only : Bool, @has_static : Bool)
     end
 
     @[AlwaysInline]
-    private def lookup(method : String, path : String, & : -> NoReturn) : Tuple(String, T, Int32)?
+    private def lookup(method : String, path : String, & : -> NoReturn) : Tuple(String, T, Int32, Bool)?
+      slashes = percents = 0_u32
       bytes = path.to_unsafe
-      slashes, percents = SIMD.tail_masks(path, 1)
-      # An escape could change the capture boundary or let a static
-      # route win after decoding. Let the shape matcher decide.
-      yield unless percents == 0 && bytes[0] == PathSegment::SLASH
+      {% if flag?(:x86_64) %}
+        slashes, percents = SIMD.short_masks(path)
+        yield unless slashes & 1 == 1
+        slashes >>= 1
+      {% else %}
+        slashes, percents = SIMD.tail_masks(path, 1)
+        yield unless percents == 0 && bytes[0] == PathSegment::SLASH
+      {% end %}
       # A zero mask gives 32, past the end of any eligible path.
       length = slashes.trailing_zeros_count
       start = length &+ 1
       size = path.bytesize
       size &-= 1 if bytes[size &- 1] == PathSegment::SLASH
+      {% if flag?(:x86_64) %}
+        # An escape in the capture is harmless unless a static route could
+        # win after decoding or the scanner could skip the slash itself.
+        if percents != 0
+          last_escape = 31 &- percents.leading_zeros_count
+          yield if @has_static || last_escape &+ 3 > start
+        end
+        if @single_segment_only
+          # Ignore a trailing delimiter, which is already outside size.
+          rest = slashes & (slashes &- 1)
+          yield if rest.trailing_zeros_count &+ 1 < size
+        end
+      {% end %}
       return if start >= size
       suffix = Bytes.new(bytes + start, size &- start, read_only: true)
       if hit = @table.lookup(method, suffix)
-        {hit[0], hit[1], length}
+        {hit[0], hit[1], length, percents != 0}
       end
     end
 
@@ -181,9 +220,10 @@ class LuckyRouter::CompiledMatcher(T)
     def match(method : String, path : String, &) : CompiledMatch(T)?
       hit = lookup(method, path) { return yield }
       return unless hit
-      name, payload, length = hit
+      name, payload, length, escaped = hit
       params = CompiledParams.new
-      params.record({name, 0}, CompiledParams.copy_value(path.to_unsafe + 1, length))
+      value = escaped ? LuckerRouter::PathReader.decode_range(path, 1, length) : CompiledParams.copy_value(path.to_unsafe + 1, length)
+      params.record({name, 0}, value)
       CompiledMatch(T).new(payload, params)
     end
 

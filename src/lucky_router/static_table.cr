@@ -182,11 +182,18 @@ struct LuckyRouter::StaticIndex(T)
   # A slot with a zero tag is empty.
   @entries : Pointer(Entry(T))
   @mask = 0
-  # Bit n is set when a key of n bytes exists; bit 63 also covers longer keys.
-  @lengths = 0_u64
   @max_length = -1
   @unique_long_lengths = true
   @salt = ByteHash::K0
+  {% if flag?(:x86_64) %}
+    # One four-byte sample offset per short key length, or a sentinel.
+    ABSENT   = -2_i8
+    FULL_KEY = -1_i8
+    @offsets = StaticArray(Int8, PathSegment::LONG).new(ABSENT)
+  {% else %}
+    # Bit n is set when a key of n bytes exists. Bit 63 covers longer keys.
+    @lengths = 0_u64
+  {% end %}
 
   def initialize
     @entries = Pointer(Entry(T)).malloc(1)
@@ -194,6 +201,9 @@ struct LuckyRouter::StaticIndex(T)
 
   def initialize(routes : Hash(String, Hash(String, T)))
     count = routes.sum(&.[1].size)
+    {% if flag?(:x86_64) %}
+      choose_offsets(routes)
+    {% end %}
     # A long length can stand in for the hash when it picks out one path.
     lengths = Hash(Int32, String).new
     routes.each_value do |paths|
@@ -215,8 +225,36 @@ struct LuckyRouter::StaticIndex(T)
           index = (index &+ 1) & @mask
         end
         @entries[index] = Entry(T).new(tag(hash), method.bytesize, path, word(method), method, payload)
-        @lengths |= 1_u64 << Math.min(length, 63)
+        {% unless flag?(:x86_64) %}
+          @lengths |= 1_u64 << Math.min(length, 63)
+        {% end %}
         @max_length = length if length > @max_length
+      end
+    end
+  end
+
+  # Pick a window that distinguishes all distinct paths of a given
+  # length. Start at the end since routes often share a prefix. A sample
+  # chooses a slot only, and lookup always compares the complete path.
+  private def choose_offsets(routes) : Nil
+    groups = Hash(Int32, Set(String)).new { |hash, length| hash[length] = Set(String).new }
+    routes.each_value do |paths|
+      paths.each_key do |path|
+        length = path.bytesize
+        if length < PathSegment::LONG
+          @offsets[length] = FULL_KEY
+          groups[length] << path if length >= 4
+        end
+      end
+    end
+    groups.each do |length, paths|
+      seen = Set(UInt32).new
+      (length - 4).downto(0) do |offset|
+        seen.clear
+        if paths.all? { |path| seen.add?(read(path.to_unsafe + offset, UInt32)) }
+          @offsets[length] = offset.to_i8
+          break
+        end
       end
     end
   end
@@ -254,10 +292,15 @@ struct LuckyRouter::StaticIndex(T)
   @[AlwaysInline]
   def lookup(method : String, path : String | Bytes) : T?
     length = path.bytesize
-    return if length > @max_length || (@lengths >> Math.min(length, 63)) & 1 == 0
+    return if length > @max_length
     return lookup_long(method, path) if length >= PathSegment::LONG
+    {% if flag?(:x86_64) %}
+      return if @offsets.unsafe_fetch(length) == ABSENT
+    {% else %}
+      return if @lengths.bit(length) == 0
+    {% end %}
     word = word(method)
-    hash = ByteHash.hash(path.to_unsafe, length, key(word))
+    hash = short_hash(word, path.to_unsafe, length)
     index = hash.to_i32! & @mask
     while (entry = @entries + index).value.tag != 0
       if entry.value.tag == tag(hash) && same_method?(entry, method, word) && entry.value.key.bytesize == length &&
@@ -290,11 +333,25 @@ struct LuckyRouter::StaticIndex(T)
   # The probe still checks the length and compares every byte of a long key.
   @[AlwaysInline]
   private def hash(word : UInt64, pointer : UInt8*, length : Int32) : UInt64
-    if length >= PathSegment::LONG && @unique_long_lengths
+    if length < PathSegment::LONG
+      short_hash(word, pointer, length)
+    elsif @unique_long_lengths
       ByteHash.hash(length, key(word))
     else
       ByteHash.hash(pointer, length, key(word))
     end
+  end
+
+  @[AlwaysInline]
+  private def short_hash(word : UInt64, pointer : UInt8*, length : Int32) : UInt64
+    {% if flag?(:x86_64) %}
+      offset = @offsets.unsafe_fetch(length)
+      if offset >= 0
+        sample = read(pointer + offset, UInt32)
+        return ByteHash.hash(length, key(word) ^ sample)
+      end
+    {% end %}
+    ByteHash.hash(pointer, length, key(word))
   end
 
   @[AlwaysInline]

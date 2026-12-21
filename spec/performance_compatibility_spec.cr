@@ -153,6 +153,30 @@ describe "allocation-conscious matching" do
         end
       end
 
+      it "distinguishes literal suffixes from deeper captures and globs across scan blocks" do
+        router = LuckyRouter::Matcher(Symbol).new
+        router.add("get", "/:user/edit", :edit)
+        router.add("get", "/:locale/edit/:id", :id)
+        router.add("get", "/:locale/files/*:rest", :files)
+        router.add("post", "/:user/edit", :post)
+        snapshot = router.compile(simd: tier)
+        {"", "x", "%41", "%2F", "x%", "x%2", "%/x", "%%/", "猫"}.each do |value|
+          (0..28).each do |length|
+            prefix = "/" + "x" * length + value
+            {"/edit", "/edit/", "/edit//", "/edit/42", "/%65dit", "/files/a/b/", "/files/%2F", "/miss"}.each do |tail|
+              path = prefix + tail
+              {"get", "post"}.each do |method|
+                live = router.match(method, path)
+                found = snapshot.match(method, path)
+                found.try(&.params.to_a).should eq(live.try(&.params.to_a)), path
+                found.try(&.payload).should eq(live.try(&.payload)), path
+                snapshot.match_payload(method, path).should eq(live.try(&.payload)), path
+              end
+            end
+          end
+        end
+      end
+
       it "finds captures across unaligned scan blocks" do
         router = LuckyRouter::Matcher(Symbol).new
         router.add("get", "/users/:id/details", :show)
@@ -570,6 +594,26 @@ describe "bounded percent decoding" do
 end
 
 describe "compiled capture capacity" do
+  it "keeps both values in order across copies, including a terminal glob" do
+    router = LuckyRouter::Matcher(Symbol).new
+    router.add("get", "/:locale/users/:id", :user)
+    router.add("get", "/:locale/files/*:rest", :files)
+    router.add("get", "/:locale/repeat/*:locale", :repeat)
+    snapshot = router.compile
+    paths = ["/en/users/42", "/en/users//", "/en/files//", "/en/files/a//b/", "/en/files/%2F",
+             "/en/files/%/", "/en/repeat/ignored", "/en/files/" + "x" * 245]
+    expect_live_matches(router, paths)
+    paths.each do |path|
+      params = snapshot.match!("get", path).params
+      copy = params
+      expected = router.match!("get", path).params
+      params.keys.should eq(expected.keys)
+      params.values.should eq(expected.values)
+      params["locale"].same?(copy["locale"]).should be_true
+      copy.to_h.should eq(expected)
+    end
+  end
+
   it "retains the right byte ranges and reuses values across copies and later matches" do
     router = LuckyRouter::Matcher(Symbol).new
     router.add("get", "/items/:id/:empty/:word/:id/:end", :items)
@@ -668,6 +712,28 @@ private def compiled_should_agree(router, paths, methods)
 end
 
 describe LuckyRouter::StaticIndex do
+  it "compares the entire path even when a four-byte sample selects the slot" do
+    first = "/one/common/end"
+    second = "/two/common/end"
+    [{first => :one}, {first => :one, second => :two}].each do |paths|
+      index = LuckyRouter::StaticIndex(Symbol).new({"get" => paths, "post" => {first => :post}})
+      index.lookup("get", first).should eq(:one)
+      index.lookup("get", second.to_slice).should eq(paths[second]?)
+      index.lookup("post", first).should eq(:post)
+      index.lookup("post", second).should be_nil
+      index.lookup("get", "/bad/common/end").should be_nil
+    end
+  end
+
+  it "falls back to the full hash when no four-byte window distinguishes the paths" do
+    paths = {"/a/shared/x" => 1, "/a/shared/y" => 2, "/b/shared/x" => 3}
+    index = LuckyRouter::StaticIndex(Int32).new({"get" => paths})
+    paths.each do |path, payload|
+      index.lookup("get", path.dup).should eq(payload)
+    end
+    index.lookup("get", "/b/shared/y").should be_nil
+  end
+
   it "finds every path of every method and rejects near misses" do
     random = Random.new(2024)
     methods = ["get", "post", "put", "patch", "delete", "GET", "", "g", "teg"]

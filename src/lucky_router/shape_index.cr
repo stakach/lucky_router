@@ -32,6 +32,7 @@ class LuckyRouter::ShapeIndex(T)
     getter method : String
     getter payload : T
     getter layout : Layout?
+    getter deferred_layout : Layout?
     # Dynamic segments and their capture slots, deepest first: the order in
     # which the walk records captures while unwinding.
     getter captures : Array(Tuple(Int32, Slot))
@@ -47,6 +48,16 @@ class LuckyRouter::ShapeIndex(T)
       @captures = dynamic.zip(slots).reverse!
       @depth = @parts.size
       @shape = {!@glob.nil?, @parts.size, @parts.size <= MAX_SEGMENTS ? ~statics : 0_u64}
+      @deferred_layout = @layout unless @glob
+      {% if flag?(:x86_64) && !flag?(:interpreted) %}
+        # A pair can also share one block instead of copying two strings.
+        # Keep the names in unwind order, including a terminal glob first.
+        if slots.size + (@glob ? 1 : 0) == 2
+          first = @glob || slots.last
+          second = slots.first
+          @deferred_layout = {first[0] => first[1], second[0] => second[1]} if first[1] != second[1]
+        end
+      {% end %}
     end
 
     def static? : Bool
@@ -517,14 +528,14 @@ class LuckyRouter::ShapeIndex(T)
 
   ESCAPED = -2
 
-  # On x86 even the widest tier can use one SSE2 load for a short path.
+  # On x86 even the widest tier can use SSE2 loads for a short path.
   # Keep the mask in a register and append the end offset directly.
   @[AlwaysInline]
   private def indexed_bounds(kernel : SIMD::Kernel, path : String, slashes : UInt64*, bounds : Int16*) : Int32
     size = path.bytesize
     {% if flag?(:x86_64) && !flag?(:interpreted) %}
-      if size <= 16
-        bits, percents = SIMD.tail_masks(path, 0)
+      if size <= 32
+        bits, percents = SIMD.short_masks(path)
         return ESCAPED unless percents == 0
         count = 1
         while bits != 0
@@ -663,7 +674,11 @@ class LuckyRouter::ShapeIndex(T)
           # At the first escape every slash so far is real: nothing has been
           # skipped yet.
           lone.value = lone_glob(bytes, bounds, count, method) if found == 0
-          return -1 unless lone.value.null?
+          unless lone.value.null?
+            # The glob still needs decoding even though its prefix won.
+            escapes.value = 1_u64.unsafe_shl(count)
+            return -1
+          end
           percents[found] = offset.to_u8!
           found &+= 1
           escaped |= 1_u64.unsafe_shl(count)
@@ -736,8 +751,8 @@ class LuckyRouter::ShapeIndex(T)
   # Records the captures of a match `find` returned, as the walk would.
   @[AlwaysInline]
   def capture(bindings : Pointer(CompiledParams), route : Route(T), path : String, bounds : Int16*, escaped : UInt64) : Nil
-    if (layout = route.layout) && escaped == 0 && !route.glob
-      bindings.value = CompiledParams.new(layout, path, bounds, route.captures)
+    if (layout = route.deferred_layout) && escaped == 0
+      bindings.value = CompiledParams.new(layout, path, bounds, route)
       return
     end
     bindings.value = CompiledParams.new(route.layout)

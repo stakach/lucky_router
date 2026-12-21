@@ -92,6 +92,19 @@ module LuckyRouter::SIMD
   end
 
   {% if flag?(:x86_64) && !flag?(:interpreted) %}
+    # Up to 32 bytes in one or two SSE2 loads. For 17–31 bytes the
+    # blocks overlap, and both copies of each mark land on the same bit.
+    @[AlwaysInline]
+    def self.short_masks(path : String) : {UInt32, UInt32}
+      size = path.bytesize
+      return tail_masks(path, 0) if size <= 16
+      raise ArgumentError.new("Invalid SIMD path") if size > 32
+      shift = size &- 16
+      low, percent_low = masks16(path.to_unsafe)
+      high, percent_high = masks16(path.to_unsafe + shift)
+      {low | high.unsafe_shl(shift), percent_low | percent_high.unsafe_shl(shift)}
+    end
+
     # Scan a terminal capture in a single SSE2 load. As in finish16, the
     # block ends at the last path byte and starts at or after the String
     # header. Ignore all marks before the capture.

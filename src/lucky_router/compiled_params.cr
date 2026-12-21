@@ -4,13 +4,13 @@ struct LuckyRouter::CompiledParams
   alias Pair = Tuple(String, String)
   include Enumerable(Pair)
 
-  # Up to two names are held inline; a route with more has a layout.
+  # Eager matches can hold two names inline. Deferred matches use a layout.
   @first_name : String?
   @first_value : String?
   @second_name : String?
   @second_value : String?
   @layout : Hash(String, Int32)?
-  # Larger matches have one block per request, shared by copies of the
+  # Matches with a layout have one block per request, shared by copies of the
   # result: the source path, then a cached value per slot, then a span per
   # slot. Only unescaped, indexed captures can defer copying a value, and
   # only they have a path and spans. Their byte offsets fit in a pair of
@@ -29,7 +29,7 @@ struct LuckyRouter::CompiledParams
     end
   end
 
-  protected def initialize(layout : Hash(String, Int32), path : String, bounds : Int16*, captures)
+  protected def initialize(layout : Hash(String, Int32), path : String, bounds : Int16*, route)
     @layout = layout
     count = layout.size
     @block = GC.malloc(sizeof(String?) + count * (sizeof(Atomic(String?)) + sizeof(Span))).as(UInt8*)
@@ -37,7 +37,13 @@ struct LuckyRouter::CompiledParams
     # Save offsets, never the caller's stack buffer. The outermost capture
     # writes last for a repeated name, just as in record.
     spans = (@block + sizeof(String?) + count * sizeof(Atomic(String?))).as(Pointer(Span))
-    captures.each do |segment, slot|
+    if glob = route.glob
+      # No escapes, so a final slash is always a delimiter.
+      stop = path.bytesize
+      stop &-= 1 if path.to_unsafe[stop &- 1] == PathSegment::SLASH
+      spans[glob[1]] = {(bounds[route.depth] &+ 1).to_u8!, stop.to_u8!}
+    end
+    route.captures.each do |segment, slot|
       spans[slot[1]] = {(bounds[segment] &+ 1).to_u8!, bounds[segment &+ 1].to_u8!}
     end
   end

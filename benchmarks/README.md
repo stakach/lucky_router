@@ -37,8 +37,9 @@ static index has missed, and only in a snapshot that has a dynamic segment or
 a glob. Exact static hits therefore do the same work as before. Shorter and
 longer paths take the scalar walk, as do other architectures.
 
-On x86-64 a path up to 16 bytes fits in one SSE2 load. All three tiers
-use the resulting slash mask directly for these paths. The same shortcut
+On x86-64 a path up to 16 bytes fits in one SSE2 load. For 17 to 32 bytes,
+two loads cover the path, one at each end. All three tiers use the combined
+slash mask directly for these paths. The same shortcut
 with NEON was slower than the NEON kernel's own short-path case on an Apple
 M4 Pro (one capture 32.5 ns against 26.6), so ARM64 does not use it.
 
@@ -72,21 +73,60 @@ LUCKY_ROUTER_SIMD=scalar /tmp/router-performance > /tmp/router-scalar.jsonl
 python3 benchmarks/compare.py /tmp/router-scalar.jsonl /tmp/router-simd.jsonl
 ```
 
+### x86-64 static keys and leading captures
+
+Median ns/op on a Ryzen AI 9 HX 375 running Linux and Crystal 1.22.0.
+The same release harness ran six times per revision on a pinned CPU,
+rotating the order and then reversing it. Each run used five samples of
+50,000 requests per lookup with automatic SIMD selection. All 114 result
+checksums matched. Differences under 1 ns are small enough to vary by run.
+
+| Compiled lookup | Main (`71e6f92`) | Before (`353f580`) | After |
+|---|---:|---:|---:|
+| Mixed traffic | 74.7 | 33.8 | 32.7 |
+| Shuffled | 86.5 | 37.8 | 36.6 |
+| Shuffled, read all values | 88.2 | 67.1 | 61.8 |
+| Static, one segment | 5.3 | 5.4 | 5.1 |
+| Static, 16 segments | 11.4 | 10.3 | 6.8 |
+| REST static hit | 8.4 | 9.1 | 7.2 |
+| REST deep static hit | 10.2 | 10.9 | 7.8 |
+| REST miss | 22.4 | 22.9 | 19.6 |
+| Two captures | 54.0 | 52.3 | 42.9 |
+| Dynamic backtracking | 39.6 | 21.3 | 19.9 |
+| Leading capture, 20-byte value | 49.4 | 45.1 | 27.0 |
+| Leading capture, escaped value | 46.9 | 48.3 | 26.2 |
+| Leading capture with a glob sibling | 41.2 | 36.2 | 20.2 |
+| Method siblings with a two-capture route, miss | 11.5 | 13.3 | 5.8 |
+| `/:locale/about` | 29.0 | 26.5 | 12.4 |
+| `/:locale/users/:id` | 48.8 | 43.9 | 38.6 |
+| `/:locale/files/*:rest` | 57.0 | 57.0 | 39.5 |
+
+Deferring two captures reduced allocation for the locale glob from 48 to
+32 bytes per lookup. Reading all values in the shuffled mix increased
+allocation from 62.9 to 65.2 bytes per lookup.
+
 ### Leading captures
 
 For routes such as `/:account/edit` and `/:user/profile`, the method and
 the literal suffix determine both the payload and the capture name.
-After an exact static miss, one SSE2 or NEON load finds the slash after the
+After an exact static miss, SSE2 or NEON finds the slash after the
 capture and checks for escapes. The matcher probes the static table implementation
 with a borrowed view of the suffix, including its leading slash. A hit
 copies just the capture for `match` and no strings for `match_payload`.
 
-This extra table applies only when every route left after static indexing
-starts with a slash and a single capture followed by literals, with no
-glob or final empty literal. It retains one entry per eligible method and
-suffix, keeping the first route in trie order on a tie. Only paths of 4
-to 16 bytes without escapes take the shortcut. The shape tables stay in
-the snapshot for longer paths and escapes.
+The table keeps the first route in trie order for each method and suffix.
+When every route left after static indexing starts with a slash and a
+single capture followed by literals, the suffix can contain several
+segments. A final empty literal needs the shape tables because the
+lookup strips a trailing slash.
+
+On x86-64, routes that require more segments can coexist with this table.
+For example, `/:locale/files/*:rest` cannot match `/en/about`, so a
+single-segment suffix still decides that lookup. Longer suffixes in such
+snapshots use the shape tables. The x86-64 shortcut covers paths of 4 to
+32 bytes. It can decode escapes confined to the capture when no static
+route could win after decoding and the scanner cannot skip the delimiter.
+NEON uses the shortcut for unescaped paths of 4 to 16 bytes.
 
 Times in ns/op on a Ryzen AI 9 HX 375 running Linux and Crystal 1.22.0.
 The same release harness ran on one pinned CPU with automatic SIMD selection
@@ -129,8 +169,17 @@ glob, the match now saves two byte offsets per value. It retains the
 immutable request path (at most 255 bytes) and caches strings as they are
 read. Repeated names share a slot, with the outermost capture winning.
 Reading every value still pays for those strings as well as the offsets.
-The inline one- and two-name cases still copy their values immediately.
-Copies of one to three bytes use inline stores.
+On x86-64, two captures with distinct names on an unescaped indexed path
+also share one block of offsets and cached values. This includes a leading
+capture followed by a glob. Reading both values allocates the two strings
+in addition to the block. Copies of one to three bytes use inline stores.
+
+For static keys of 4 to 63 bytes on x86-64, the snapshot looks for four
+consecutive bytes that distinguish all paths of each length. It starts
+at the end and moves toward the front for routes with a shared suffix.
+Lookup hashes the method, length and selected bytes, falling back to the
+full byte hash when no such window exists. Both cases compare the entire
+key before returning a hit.
 
 Long static keys (64 bytes and up) can use their length to select a slot
 when the long lengths in the table are distinct modulo 64. Lookup still

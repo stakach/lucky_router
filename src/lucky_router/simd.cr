@@ -247,6 +247,8 @@ module LuckyRouter::SIMD
       {slash, percent}
     end
 
+    # The clobbers name the xmm halves: in a function built without AVX,
+    # LLVM does not know the ymm names and drops those clobbers silently.
     @[AlwaysInline]
     protected def self.masks32(pointer : UInt8*) : {UInt32, UInt32}
       slash = uninitialized UInt32
@@ -264,7 +266,7 @@ module LuckyRouter::SIMD
          vzeroupper"
               : "=&r"(slash), "=&r"(percent)
               : "r"(pointer), "r"(SLASHES), "r"(PERCENTS)
-              : "ymm0", "ymm1", "ymm2", "memory"
+              : "xmm0", "xmm1", "xmm2", "memory"
       )
       {slash, percent}
     end

@@ -32,10 +32,23 @@ and the register state the OS saves: SSE2, AVX2, or AVX-512BW/VL in its
 scans a whole path once, writes one bit per slash into a 256-bit index and
 reports whether the path has a percent sign.
 
-A lookup builds the index for a path of 4 to 255 bytes, after the exact
+A lookup can use the index for paths of 4 to 255 bytes, after the exact
 static index has missed, and only in a snapshot that has a dynamic segment or
 a glob. Exact static hits therefore do the same work as before. Shorter and
 longer paths take the scalar walk, as do other architectures.
+
+On x86-64 a path up to 16 bytes fits in one SSE2 load. All three tiers
+use the resulting slash mask directly for these paths.
+
+Some x86-64 lookups can skip segmentation altogether. A 128-slot table
+groups routes by the first two bytes after the leading slash and the first
+byte of the method. An empty slot rules out a match. If a slot identifies a
+single literal prefix followed by a glob or one capture, the matcher checks
+the full prefix and method. A glob can then take the whole suffix. For a
+capture of up to 16 bytes, one SSE2 load checks for extra segments and
+escapes. Longer captures, ambiguous escapes and collisions use the regular
+shape lookup. The table costs 1 KiB plus entries per eligible snapshot.
+Snapshots with a wildcard in either leading segment skip this table.
 
 NEON has no instruction that packs a comparison into one bit per byte, so its
 kernel keeps one distinct bit of each matching byte and folds neighbouring
@@ -57,9 +70,90 @@ LUCKY_ROUTER_SIMD=scalar /tmp/router-performance > /tmp/router-scalar.jsonl
 python3 benchmarks/compare.py /tmp/router-scalar.jsonl /tmp/router-simd.jsonl
 ```
 
-The x86-64 results below are for the first design, in which the index only
-replaced the byte loop that finds the next slash during the trie walk. Shape
-tables have not been timed on x86-64 outside the CI benchmark job.
+### x86-64 mixed traffic
+
+The original `compiled_mixed` case cycles through 14 paths and reads each
+match's payload and parameter count. The 20-capture route alone accounted
+for more than half of that time. Two additional cases shuffle 128 copies of
+the same paths with a fixed seed. `compiled_shuffled` reads the same fields
+as the original. `compiled_shuffled_values` also iterates every parameter
+and includes its value's byte count in the checksum.
+
+For more than two distinct names on an unescaped indexed route without a
+glob, the match now saves two byte offsets per value. It retains the
+immutable request path (at most 255 bytes) and caches strings as they are
+read. Repeated names share a slot, with the outermost capture winning.
+Reading every value still pays for those strings as well as the offsets.
+The inline one- and two-name cases still copy their values immediately.
+Copies of one to three bytes use inline stores.
+
+Long static keys (64 bytes and up) can use their length to select a slot
+when the long lengths in the table are distinct modulo 64. Lookup still
+compares the full key. If two lengths share a bit, the table uses the full
+byte hash. Glob capture also skips a second scan unless a percent sign
+within two bytes of the final slash could have hidden that delimiter.
+
+On a Ryzen AI 9 HX 375 running Linux with Crystal 1.22.0, each timing
+is the median in ns/op of five interleaved release runs pinned to one CPU
+with automatic SIMD selection, five samples and 50,000 requests per sample.
+All three builds used the same harness. “Initial” is `52bc836`, “Short paths”
+includes the SSE2 and prefix shortcuts measured below, and “Current”
+includes the capture, glob and static table changes.
+
+| Compiled lookup | Initial | Short paths | Current | Bytes/op, short paths → current |
+|---|---:|---:|---:|---:|
+| Mixed traffic | 67.3 | 60.8 | 33.5 | 61.7 → 27.4 |
+| Shuffled | 72.9 | 67.1 | 39.2 | 61.8 → 27.4 |
+| Shuffled, read all values | 74.1 | 67.4 | 67.7 | 61.7 → 62.9 |
+| 20 captures, count only | 469.9 | 479.1 | 187.3 | 704.0 → 224.0 |
+| 100 static segments | 57.5 | 57.0 | 10.5 | 0.0 → 0.0 |
+| Encoded glob | 54.0 | 45.2 | 33.7 | 32.0 → 32.0 |
+| Two captures | 52.1 | 54.4 | 51.9 | 32.0 → 32.0 |
+| Late miss | 18.5 | 20.9 | 21.2 | 0.0 → 0.0 |
+| REST UUID with captures | 71.5 | 72.4 | 73.7 | 64.0 → 64.0 |
+
+The standard mix took 45% less time and allocated 56% fewer bytes than
+the previous version with the short-path optimizations. When every value
+was read, the timing was within 1 ns and the offsets added 1.2 bytes per
+request on average. Workloads dominated by one or two captures should
+expect smaller changes.
+
+### Earlier x86-64 shape lookup
+
+The following runs used the same release harness on a Ryzen AI 9 HX 375
+running Linux with Crystal 1.22.0 and automatic tier selection. Each cell
+is the median in ns/op of five interleaved runs pinned to one CPU, with
+five samples of 50,000 requests per run. The first two columns of timings
+use the pre-SIMD revision (`71e6f92`) and the initial shape tables
+(`52bc836`). The last includes the short-path and terminal-prefix changes.
+
+| Compiled lookup | Pre-SIMD | Shape tables | Optimized |
+|---|---:|---:|---:|
+| REST route, UUID id, `match_payload` | 57.1 | 31.5 | 32.1 |
+| REST route, UUID id, captures | 106.0 | 75.9 | 77.2 |
+| REST route, short id, `match_payload` | 51.7 | 32.4 | 33.6 |
+| REST route, short id, captures | 81.2 | 59.8 | 58.6 |
+| REST miss after the resource | 22.4 | 24.4 | 24.7 |
+| REST exact static hit | 9.0 | 8.3 | 9.0 |
+| One capture | 35.9 | 39.0 | 28.0 |
+| Two captures | 54.4 | 53.9 | 56.7 |
+| Optional segment | 36.4 | 39.3 | 27.3 |
+| Glob | 42.5 | 52.4 | 40.3 |
+| Encoded capture | 46.9 | 54.2 | 39.3 |
+| Encoded glob | 54.8 | 59.0 | 50.1 |
+| Early miss | 11.0 | 17.6 | 6.9 |
+| Late miss | 26.4 | 20.4 | 21.2 |
+| Dynamic backtracking | 40.5 | 46.7 | 46.1 |
+| Dynamic miss | 11.0 | 15.8 | 13.6 |
+| Method backtracking | 47.2 | 49.0 | 48.0 |
+| Method miss | 11.4 | 15.0 | 13.9 |
+| 20 captures | 615.9 | 525.1 | 524.8 |
+| Mixed traffic | 77.4 | 68.3 | 68.1 |
+
+### Earlier x86-64 kernel comparison
+
+In the first design the index only replaced the byte loop that finds the
+next slash during the trie walk.
 
 Local results in ns/op on a Ryzen AI 9 HX 375 running Linux with Crystal
 1.22.0. "Before" is the previous release. Each figure is the median of six
@@ -160,9 +254,9 @@ between runs.
 Outside the harness, an escaped id on a five-segment REST route takes 32 ns
 with `match_payload` against 81 before.
 
-What is left on routes with captures is mostly allocation. `match` copies
-each capture into a new String, which costs about 0.37 ns per byte
-allocated: routing the 20-capture path takes about 27 ns of its 389.
+These ARM64 measurements predate deferred capture copying. In this version
+each capture was copied into a new String, costing about 0.37 ns per byte
+allocated. Routing the 20-capture path took about 27 ns of its 389.
 
 The encoded glob case is level rather than faster. Its route is two segments
 deep, and the walk never reads the escaped tail either.

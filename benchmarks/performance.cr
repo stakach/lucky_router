@@ -103,6 +103,25 @@ if router.responds_to?(:compile)
     cursor = (cursor + 1) % mixed.size
     RouterPerformance.consume(compiled.match("get", path))
   end
+
+  # Rotate through the same paths in a reproducible shuffled order. Read
+  # every value as well as counting parameters so capture costs stay visible.
+  shuffled = (mixed * 128).shuffle(random: Random.new(42_u64))
+  cursor = 0
+  RouterPerformance.measure("compiled_shuffled") do
+    path = shuffled[cursor]
+    cursor = (cursor + 1) % shuffled.size
+    RouterPerformance.consume(compiled.match("get", path))
+  end
+  cursor = 0
+  RouterPerformance.measure("compiled_shuffled_values") do
+    path = shuffled[cursor]
+    cursor = (cursor + 1) % shuffled.size
+    result = compiled.match("get", path)
+    checksum = RouterPerformance.consume(result)
+    result.try &.params.each { |_, value| checksum &+= value.bytesize.to_u64 }
+    checksum
+  end
 end
 
 if siblings.responds_to?(:compile)

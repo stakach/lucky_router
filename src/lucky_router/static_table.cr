@@ -65,19 +65,31 @@ class LuckyRouter::StaticTable(V)
   # Bit n is set when a key of n bytes exists; bit 63 also covers longer keys.
   @lengths = 0_u64
   @max_length = 0
+  @unique_long_lengths = true
   getter size : Int32
 
   # Later duplicates replace earlier values, as with Hash#[]=.
   def initialize(pairs : Enumerable(Tuple(String, V)))
     unique = Hash(String, V).new
-    pairs.each { |key, value| unique[key] = value }
+    # A long length can stand in for the hash if it picks out at most
+    # one key. Track lengths modulo 64 without allocating another table.
+    # An alias just keeps the full byte hash for all long keys.
+    seen = 0_u64
+    pairs.each do |key, value|
+      if key.bytesize >= PathSegment::LONG
+        bit = 1_u64 << (key.bytesize & 63)
+        @unique_long_lengths = false if seen & bit != 0
+        seen |= bit
+      end
+      unique[key] = value
+    end
     @size = unique.size
     capacity = Math.pw2ceil(Math.max(@size * 2, 4))
     @mask = capacity - 1
     @entries = Array(Entry(V)?).new(capacity, nil)
     unique.each do |key, value|
       length = key.bytesize
-      hash = ByteHash.hash(key.to_unsafe, length)
+      hash = length >= PathSegment::LONG ? long_hash(key.to_unsafe, length) : ByteHash.hash(key.to_unsafe, length)
       index = hash.to_i32! & @mask
       while @entries[index]
         index = (index &+ 1) & @mask
@@ -98,6 +110,12 @@ class LuckyRouter::StaticTable(V)
     lookup(segment.to_unsafe, segment.length)
   end
 
+  @[AlwaysInline]
+  private def long_hash(pointer : UInt8*, length : Int32) : UInt64
+    # The probe still checks the length and compares every byte.
+    @unique_long_lengths ? (length.to_u64! &* ByteHash::K0).rotate_left(32) : ByteHash.hash(pointer, length)
+  end
+
   # Long keys leave before the probe and compare through libc out of line, so
   # that call does not cost the short path its registers.
   {% for long in [false, true] %}
@@ -111,7 +129,11 @@ class LuckyRouter::StaticTable(V)
         return lookup_long(pointer, length) if length >= PathSegment::LONG
 
     {% end %}
-      hash = ByteHash.hash(pointer, length)
+      {% if long %}
+        hash = long_hash(pointer, length)
+      {% else %}
+        hash = ByteHash.hash(pointer, length)
+      {% end %}
       tag = (hash >> 32).to_u32!
       entries = @entries.to_unsafe
       index = hash.to_i32! & @mask

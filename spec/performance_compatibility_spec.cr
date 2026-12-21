@@ -182,6 +182,39 @@ describe "allocation-conscious matching" do
     end
   end
 
+  it "checks terminal prefixes, methods and escaped boundaries before taking a shortcut" do
+    router = LuckyRouter::Matcher(Symbol).new
+    router.add("get", "/users/?:id", :user)
+    router.add("post", "/users/:id", :update)
+    router.add("get", "/files/*:rest", :files)
+    router.add("get", "/in/box/:id", :mail)
+    router.add("get", "/a/:id", :short)
+    expect_live_matches(router, {
+      "/users", "/users/", "/users//", "/users/42/", "/users/42/details",
+      "/users/a%2Fb", "/users/%/x", "/users/a%/", "/users/%//b/c",
+      "/users/" + "x" * 16, "/users/" + "x" * 17, "/users/" + "x" * 200,
+      "/%75sers/42", "/u%73ers/42", "/us%65rs/42", "/useless/42",
+      "/files/", "/files//", "/files/a/b/", "/files/a%2Fb/c%20d/",
+      "/in/box/7", "/in/box/7/8", "/a/7", "users/42", "/missing/path",
+    })
+
+    tails = (1..17).flat_map do |size|
+      (0...size).flat_map do |index|
+        ["/", "%"].map { |mark| "/users/" + "x" * index + mark + "y" * (size - index - 1) }
+      end
+    end
+    expect_live_matches(router, tails)
+
+    # Sharing a prefix must preserve static precedence, including when
+    # the competing literal only matches after decoding.
+    router.add("get", "/users/new", :new)
+    router.add("get", "/files/public/:id", :public)
+    expect_live_matches(router, {
+      "/users/new", "/users/n%65w", "/users/42", "/files/public/7",
+      "/files/p%75blic/7", "/files/other/7", "/in/box/7",
+    })
+  end
+
   it "matches whole routes by shape exactly where the walk would" do
     router = LuckyRouter::Matcher(Symbol).new
     router.add("get", "/api/v2/users/:id", :user)
@@ -310,9 +343,11 @@ describe "allocation-conscious matching" do
   it "copies glob suffixes with exactly the reader's trailing slash semantics" do
     router = LuckyRouter::Matcher(Symbol).new
     router.add("get", "/files/*:rest", :files)
-    ["a//b/", "a//", "%/", "%A/", "%2F/", "%/a/", "%25/a+b/"].each do |suffix|
+    compiled = router.compile
+    ["a//b/", "a//", "%/", "%A/", "%2F/", "%/a/", "%25/a+b/", "%%/", "%%%/", "%%%%/", "%a%/", "x%a%z/", "a%2Fb"].each do |suffix|
       expected = LuckerRouter::PathReader.new(suffix).to_a.join('/')
       router.match!("get", "/files/#{suffix}").params["rest"].should eq(expected)
+      compiled.match!("get", "/files/#{suffix}").params["rest"].should eq(expected)
     end
   end
 
@@ -506,6 +541,31 @@ describe "bounded percent decoding" do
 end
 
 describe "compiled capture capacity" do
+  it "retains the right byte ranges and reuses values across copies and later matches" do
+    router = LuckyRouter::Matcher(Symbol).new
+    router.add("get", "/items/:id/:empty/:word/:id/:end", :items)
+    compiled = router.compile
+    prefix = "/items/42//猫/ignored/"
+    path = prefix + "x" * (255 - prefix.bytesize)
+    params = compiled.match!("get", path).params
+    copy = params
+    expected = router.match!("get", path).params
+    params.size.should eq(4)
+    params.has_key?("id").should be_true
+    params.has_key?("missing").should be_false
+    params.keys.should eq(expected.keys)
+    other = compiled.match!("get", "/items/a/b/c/d/e").params
+    other["id"].should eq("a")
+    params["id"].should eq("42")
+    params["empty"].should eq("")
+    params["word"].should eq("猫")
+    copy.fetch("end", "").same?(params["end"]).should be_true
+    copy.to_a.should eq(expected.to_a)
+    params.to_h.should eq(expected)
+    params.hash.should eq(expected.hash)
+    expect_live_matches(router, {path + "y", prefix + "z/", "/items/%2F/b/c/d/e"})
+  end
+
   it "preserves bindings for many captures and repeated names" do
     router = LuckyRouter::Matcher(Symbol).new
     route = "/many/" + (1..80).map { |i| ":p#{i}" }.join('/')
@@ -579,6 +639,18 @@ private def compiled_should_agree(router, paths, methods)
 end
 
 describe LuckyRouter::StaticTable do
+  it "checks all long bytes with distinct, shared and aliased lengths" do
+    first = "a" * 64
+    other = "a" * 31 + "b" + "a" * 32
+    {first + "x", other, first + first}.each do |second|
+      table = LuckyRouter::StaticTable(Int32).new([{first, 1}, {second, 2}])
+      table[first.dup]?.should eq(1)
+      table[second.dup]?.should eq(2)
+      table["b" * first.bytesize]?.should be_nil
+      table["b" * second.bytesize]?.should be_nil
+    end
+  end
+
   it "finds every key and rejects near misses across lengths and capacities" do
     random = Random.new(4242)
     [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 1000].each do |count|

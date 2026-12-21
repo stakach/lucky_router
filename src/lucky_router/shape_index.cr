@@ -178,6 +178,9 @@ class LuckyRouter::ShapeIndex(T)
   @lone_starts : StaticArray(UInt64, 4)
 
   def initialize(routes : Array(Route(T)), literals : Enumerable(String), skip_static : Bool)
+    {% if flag?(:x86_64) && !flag?(:interpreted) %}
+      @direct = direct_entries(routes)
+    {% end %}
     @literals = StaticTable(Bool).new(literals.map { |literal| {literal, true} })
     @strict = routes.any? { |route| route.parts.size <= MAX_SEGMENTS && !route.indexable? }
     @lone_globs, @lone_starts = lone_globs(routes)
@@ -382,6 +385,79 @@ class LuckyRouter::ShapeIndex(T)
     true
   end
 
+  {% if flag?(:x86_64) && !flag?(:interpreted) %}
+    # A bucket with one terminal capture or glob can answer directly after
+    # comparing the literal prefix and method. Empty buckets prove a miss.
+    # Collisions and ambiguous prefixes leave the normal shape plan in charge.
+    DIRECT_SIZE = 128
+    @direct = Pointer(Pointer(Entry(T))).null
+
+    @[AlwaysInline]
+    private def bucket(bytes : UInt8*, method : String) : Int32
+      (bytes[0].to_i32! &* 37 ^ bytes[1] ^ method.to_unsafe[0]) & (DIRECT_SIZE - 1)
+    end
+
+    private def direct_entries(routes : Array(Route(T))) : Pointer(Pointer(Entry(T)))
+      empty = Pointer(Pointer(Entry(T))).null
+      buckets = Hash(Int32, Array(Route(T))).new { |hash, key| hash[key] = [] of Route(T) }
+      # Only consult the table for / followed by two literal bytes.
+      # A wildcard in either leading segment could match every bucket.
+      routes.each do |route|
+        return empty unless route.parts[0]? == ""
+        next if route.depth == 1 && !route.glob
+        first = route.parts[1]? || return empty
+        next if first.bytesize < 2
+        buckets[bucket(first.to_unsafe, route.method)] << route
+      end
+      table = Pointer(Pointer(Entry(T))).malloc(DIRECT_SIZE)
+      any = false
+      buckets.each do |index, group|
+        table[index] = Pointer(Entry(T)).new(UNDECIDED)
+        # A single literal can share the bucket. Once we have matched
+        # the slash ending the prefix it cannot match the remaining tail.
+        group.reject! { |route| route.depth == 2 && !route.glob }
+        next unless group.size == 1
+        route = group.first
+        next unless route.indexable?
+        next unless route.glob ? route.captures.empty? : route.captures.size == 1 && route.parts.last.nil?
+        table[index] = Pointer(Entry(T)).malloc(1, Entry(T).new(1_u32, route.key + "/", route.method, route.payload, route))
+        any = true
+      end
+      any ? table : empty
+    end
+
+    @[AlwaysInline]
+    private def direct(path : String, method : String, bounds : Int16*, escaped : UInt64*) : Pointer(Entry(T))
+      bytes = path.to_unsafe
+      fallback = Pointer(Entry(T)).new(UNDECIDED)
+      return fallback unless bytes[0] == PathSegment::SLASH
+      return fallback if bytes[1] == PathSegment::SLASH || bytes[2] == PathSegment::SLASH
+      return fallback if bytes[1] == PathSegment::PERCENT || bytes[2] == PathSegment::PERCENT
+      entry = @direct[bucket(bytes + 1, method)]
+      return entry if entry.null? || entry.address == UNDECIDED
+      key = entry.value.key
+      start = key.bytesize
+      return fallback unless start < path.bytesize && same?(bytes, key.to_unsafe, start)
+      name = entry.value.method
+      return fallback unless name.same?(method) || name == method
+      route = entry.value.route
+      if route.glob
+        bounds[route.depth] = (start &- 1).to_i16!
+      else
+        length = path.bytesize &- start
+        return fallback if length > 16
+        slashes, percents = SIMD.tail_masks(path, start)
+        # A malformed escape can hide a delimiter from the scalar scanner.
+        return fallback if percents != 0 && slashes != 0
+        return Pointer(Entry(T)).null unless slashes == 0 || slashes == 1_u32.unsafe_shl(length &- 1)
+        bounds[route.depth &- 1] = (start &- 1).to_i16!
+        bounds[route.depth] = (slashes == 0 ? path.bytesize : path.bytesize &- 1).to_i16!
+        escaped.value = 1_u64.unsafe_shl(route.depth &- 1) if percents != 0
+      end
+      entry
+    end
+  {% end %}
+
   # The address returned when the trie walk has to decide.
   UNDECIDED = 1_u64
 
@@ -391,17 +467,20 @@ class LuckyRouter::ShapeIndex(T)
   @[AlwaysInline]
   def find(kernel : SIMD::Kernel, path : String, method : String, bounds : Int16*, escaped : UInt64*) : Pointer(Entry(T))
     size = path.bytesize
-    return Pointer(Entry(T)).new(UNDECIDED) if size > SIMD::MAX_PATH
+    return Pointer(Entry(T)).new(UNDECIDED) if size > SIMD::MAX_PATH || size < SIMD::MIN_INDEXED
     percents = uninitialized StaticArray(UInt8, MAX_ESCAPES)
     percent_count = 0
     escaped.value = 0_u64
+    {% if flag?(:x86_64) && !flag?(:interpreted) %}
+      unless @direct.null?
+        entry = direct(path, method, bounds, escaped)
+        return entry unless entry.address == UNDECIDED
+      end
+    {% end %}
     slashes = uninitialized SIMD::Index
     bounds[0] = -1_i16
-    if kernel.index(path, slashes.to_unsafe)
-      count = boundaries(slashes.to_unsafe, size, bounds)
-    elsif @strict
-      count = -1
-    else
+    count = indexed_bounds(kernel, path, slashes.to_unsafe, bounds)
+    if count == ESCAPED && !@strict
       lone = Pointer(Entry(T)).null
       count = escaped_bounds(path, method, bounds, percents.to_unsafe, pointerof(percent_count), escaped, pointerof(lone))
       return lone unless lone.null?
@@ -434,6 +513,30 @@ class LuckyRouter::ShapeIndex(T)
       group += 1
     end
     Pointer(Entry(T)).null
+  end
+
+  ESCAPED = -2
+
+  # On x86 even the widest tier can use one SSE2 load for a short path.
+  # Keep the mask in a register and append the end offset directly.
+  @[AlwaysInline]
+  private def indexed_bounds(kernel : SIMD::Kernel, path : String, slashes : UInt64*, bounds : Int16*) : Int32
+    size = path.bytesize
+    {% if flag?(:x86_64) && !flag?(:interpreted) %}
+      if size <= 16
+        bits, percents = SIMD.tail_masks(path, 0)
+        return ESCAPED unless percents == 0
+        count = 1
+        while bits != 0
+          bounds[count] = bits.trailing_zeros_count.to_i16!
+          bits &= bits &- 1
+          count &+= 1
+        end
+        bounds[count] = size.to_i16!
+        return count
+      end
+    {% end %}
+    kernel.index(path, slashes) ? boundaries(slashes, size, bounds) : ESCAPED
   end
 
   # Fills `bounds` with the offset of every slash and of the path's end, and
@@ -633,6 +736,10 @@ class LuckyRouter::ShapeIndex(T)
   # Records the captures of a match `find` returned, as the walk would.
   @[AlwaysInline]
   def capture(bindings : Pointer(CompiledParams), route : Route(T), path : String, bounds : Int16*, escaped : UInt64) : Nil
+    if (layout = route.layout) && escaped == 0 && !route.glob
+      bindings.value = CompiledParams.new(layout, path, bounds, route.captures)
+      return
+    end
     bindings.value = CompiledParams.new(route.layout)
     bytes = path.to_unsafe
     if glob = route.glob
@@ -641,7 +748,7 @@ class LuckyRouter::ShapeIndex(T)
     route.captures.each do |segment, slot|
       start = bounds[segment].to_i32 + 1
       size = bounds[segment + 1].to_i32 - start
-      bindings.value.record(slot, escaped.bit(segment) == 1 ? LuckerRouter::PathReader.decode_range(path, start, size) : String.new(bytes + start, size))
+      bindings.value.record(slot, escaped.bit(segment) == 1 ? LuckerRouter::PathReader.decode_range(path, start, size) : CompiledParams.copy_value(bytes + start, size))
     end
   end
 end

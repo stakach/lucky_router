@@ -92,6 +92,18 @@ module LuckyRouter::SIMD
   end
 
   {% if flag?(:x86_64) && !flag?(:interpreted) %}
+    # Scan a terminal capture in a single SSE2 load. As in finish16, the
+    # block ends at the last path byte and starts at or after the String
+    # header. Ignore all marks before the capture.
+    @[AlwaysInline]
+    def self.tail_masks(path : String, start : Int32) : {UInt32, UInt32}
+      size = path.bytesize
+      raise ArgumentError.new("Invalid SIMD tail") unless size >= MIN_INDEXED && 0 <= start < size && size &- start <= 16
+      slash, percent = masks16(path.to_unsafe + size - 16)
+      shift = 16 &- (size &- start)
+      {slash.unsafe_shr(shift), percent.unsafe_shr(shift)}
+    end
+
     # SSE2 is part of the x86-64 baseline.
     struct SSE2 < Kernel
       def tier : Tier

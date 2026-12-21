@@ -72,12 +72,12 @@ LUCKY_ROUTER_SIMD=scalar /tmp/router-performance > /tmp/router-scalar.jsonl
 python3 benchmarks/compare.py /tmp/router-scalar.jsonl /tmp/router-simd.jsonl
 ```
 
-### x86-64 leading captures
+### Leading captures
 
 For routes such as `/:account/edit` and `/:user/profile`, the method and
 the literal suffix determine both the payload and the capture name.
-After an exact static miss, one SSE2 load finds the slash after the capture
-and checks for escapes. The matcher probes the static table implementation
+After an exact static miss, one SSE2 or NEON load finds the slash after the
+capture and checks for escapes. The matcher probes the static table implementation
 with a borrowed view of the suffix, including its leading slash. A hit
 copies just the capture for `match` and no strings for `match_payload`.
 
@@ -107,6 +107,13 @@ change, and five for main (`71e6f92`).
 | Two captures | 57.9 | 58.3 | 56.7 |
 | REST exact static hit | 8.4 | 9.3 | 8.4 |
 | REST UUID, `match_payload` | 54.3 | 29.7 | 29.9 |
+
+ARM64 uses the same table through a NEON load, with the probe kept out of
+line. Inlined into the lookup that every request shares, as on x86-64, it
+cost exact static hits on an Apple M4 Pro up to 1 ns (a 32-byte static path
+went from 5.0 to 6.0 ns). Out of line, static hits are unchanged and the
+leading-capture cases pay under 1 ns for the call (dynamic miss 3.5 ns
+against 2.7). The [ARM64 results](#arm64-results) include these cases.
 
 ### x86-64 mixed traffic
 
@@ -297,44 +304,45 @@ run. Differences under about 1 ns are within the noise between runs.
 
 | Compiled lookup | Before | This change |
 |---|---:|---:|
-| REST route, UUID id, `match_payload` | 60.8 | 20.4 |
-| REST route, UUID id, captures | 93.9 | 48.0 |
-| REST route, short id, `match_payload` | 55.5 | 22.4 |
-| REST route, short id, captures | 79.1 | 38.1 |
-| REST miss after the resource | 26.0 | 13.3 |
-| REST exact static hit | 10.9 | 9.2 |
-| REST exact static hit, `match_payload` | 9.6 | 6.4 |
-| Static, one segment | 5.1 | 4.3 |
-| Static, five segments | 5.6 | 4.3 |
-| Static, 16 segments | 8.7 | 7.2 |
-| `/healthz` | 8.1 | 4.5 |
-| One capture | 30.5 | 18.2 |
-| Two captures | 46.3 | 34.6 |
-| Optional segment | 30.6 | 19.3 |
-| Glob | 35.6 | 23.6 |
-| Encoded capture | 38.7 | 29.1 |
-| Encoded glob | 51.3 | 33.2 |
-| Early miss | 11.6 | 3.5 |
-| Late miss | 25.3 | 11.3 |
-| Dynamic backtracking | 36.5 | 31.4 |
-| Dynamic miss | 12.4 | 9.1 |
-| Method backtracking | 34.5 | 29.9 |
-| Method miss | 9.9 | 9.3 |
-| 20 captures, count only | 480.9 | 109.1 |
-| 100 static segments | 67.5 | 12.6 |
-| 24-byte compressed prefix | 7.6 | 6.8 |
-| 256-byte compressed prefix | 15.9 | 11.5 |
-| 256-byte indexed path | 36.7 | 9.5 |
-| Mixed traffic | 64.4 | 26.4 |
-| Shuffled | 71.1 | 30.7 |
-| Shuffled, read all values | 72.0 | 47.9 |
+| REST route, UUID id, `match_payload` | 60.5 | 20.3 |
+| REST route, UUID id, captures | 94.7 | 47.4 |
+| REST route, short id, `match_payload` | 56.5 | 21.8 |
+| REST route, short id, captures | 79.1 | 38.2 |
+| REST miss after the resource | 26.2 | 13.4 |
+| REST exact static hit | 10.9 | 8.5 |
+| REST exact static hit, `match_payload` | 9.8 | 7.0 |
+| Static, one segment | 5.1 | 4.0 |
+| Static, five segments | 5.5 | 4.3 |
+| Static, 16 segments | 8.8 | 7.5 |
+| `/healthz` | 8.3 | 4.5 |
+| One capture | 31.2 | 18.5 |
+| Two captures | 47.5 | 34.2 |
+| Optional segment | 31.1 | 19.3 |
+| Glob | 35.3 | 24.0 |
+| Encoded capture | 38.8 | 29.3 |
+| Encoded glob | 52.3 | 34.1 |
+| Early miss | 12.1 | 3.8 |
+| Late miss | 25.6 | 11.8 |
+| Dynamic backtracking | 37.4 | 22.1 |
+| Dynamic miss | 12.8 | 3.5 |
+| Method backtracking | 35.8 | 20.4 |
+| Method miss | 10.1 | 5.0 |
+| 20 captures, count only | 485.6 | 108.3 |
+| 100 static segments | 67.5 | 12.3 |
+| 24-byte compressed prefix | 7.6 | 6.9 |
+| 256-byte compressed prefix | 15.9 | 11.8 |
+| 256-byte indexed path | 36.8 | 9.4 |
+| Mixed traffic | 64.7 | 25.6 |
+| Shuffled | 71.5 | 30.8 |
+| Shuffled, read all values | 72.4 | 47.0 |
 
 Every compiled case in the harness is faster than before.
 
 The terminal-prefix table accounts for most of the single-capture, glob and
-early miss gains, deferred capture copying for the 20-capture case, the
-length-selected slot for the long static paths, and the single static table
-for the exact static hits.
+early miss gains, the suffix table for the backtracking and miss cases
+whose routes start with a capture, deferred capture copying for the
+20-capture case, the length-selected slot for the long static paths, and the
+single static table for the exact static hits.
 
 Building a snapshot takes longer, and a large one retains more:
 

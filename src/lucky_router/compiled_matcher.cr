@@ -12,7 +12,7 @@ class LuckyRouter::CompiledMatcher(T)
   @shapes : ShapeIndex(T)?
   @kernel : SIMD::Kernel
 
-  {% if flag?(:x86_64) && !flag?(:interpreted) %}
+  {% if (flag?(:x86_64) || flag?(:aarch64)) && !flag?(:interpreted) %}
     @suffixes : SuffixIndex(T)?
   {% end %}
 
@@ -28,7 +28,7 @@ class LuckyRouter::CompiledMatcher(T)
       routes = [] of ShapeIndex::Route(T)
       literals = Set(String).new
       @root.collect_routes([] of String?, [] of Node::Slot, routes, literals)
-      {% if flag?(:x86_64) && !flag?(:interpreted) %}
+      {% if (flag?(:x86_64) || flag?(:aarch64)) && !flag?(:interpreted) %}
         @suffixes = SuffixIndex(T).build(routes, static_index)
       {% end %}
       @shapes = ShapeIndex(T).new(routes, literals, skip_static: static_index)
@@ -85,9 +85,9 @@ class LuckyRouter::CompiledMatcher(T)
 
   private def walk_match(method : String, path : String) : CompiledMatch(T)?
     if (shapes = @shapes) && path.bytesize >= SIMD::MIN_INDEXED
-      {% if flag?(:x86_64) && !flag?(:interpreted) %}
+      {% if (flag?(:x86_64) || flag?(:aarch64)) && !flag?(:interpreted) %}
         if (suffixes = @suffixes) && path.bytesize <= SuffixIndex::MAX_PATH
-          return suffixes.match(method, path) { shape_match(shapes, method, path) }
+          return suffix_match(suffixes, shapes, method, path)
         end
       {% end %}
       return shape_match(shapes, method, path)
@@ -97,9 +97,9 @@ class LuckyRouter::CompiledMatcher(T)
 
   private def walk_payload(method : String, path : String) : T?
     if (shapes = @shapes) && path.bytesize >= SIMD::MIN_INDEXED
-      {% if flag?(:x86_64) && !flag?(:interpreted) %}
+      {% if (flag?(:x86_64) || flag?(:aarch64)) && !flag?(:interpreted) %}
         if (suffixes = @suffixes) && path.bytesize <= SuffixIndex::MAX_PATH
-          return suffixes.match_payload(method, path) { shape_payload(shapes, method, path) }
+          return suffix_payload(suffixes, shapes, method, path)
         end
       {% end %}
       return shape_payload(shapes, method, path)
@@ -107,8 +107,28 @@ class LuckyRouter::CompiledMatcher(T)
     @root.find_path_payload(path, 0, method)
   end
 
+  {% if (flag?(:x86_64) || flag?(:aarch64)) && !flag?(:interpreted) %}
+    {% begin %}
+      # A method that yields is always inlined into its caller, so these
+      # decide where the suffix probe lands. x86-64 was tuned with the
+      # probe inline. On ARM64 that costs exact static hits up to 1 ns,
+      # so the probe stays out of the callers that every lookup shares.
+      {% inlining = flag?(:aarch64) ? "NoInline" : "AlwaysInline" %}
+
+      @[{{ inlining.id }}]
+      private def suffix_match(suffixes : SuffixIndex(T), shapes : ShapeIndex(T), method : String, path : String) : CompiledMatch(T)?
+        suffixes.match(method, path) { shape_match(shapes, method, path) }
+      end
+
+      @[{{ inlining.id }}]
+      private def suffix_payload(suffixes : SuffixIndex(T), shapes : ShapeIndex(T), method : String, path : String) : T?
+        suffixes.match_payload(method, path) { shape_payload(shapes, method, path) }
+      end
+    {% end %}
+  {% end %}
+
   # For tables of /:capture/literal/... routes, the method and the entire
-  # suffix identify the winner. One SSE2 mask locates the end of the
+  # suffix identify the winner. One 16-byte mask locates the end of the
   # capture. The remaining slashes are part of the key.
   private class SuffixIndex(T)
     MAX_PATH = 16

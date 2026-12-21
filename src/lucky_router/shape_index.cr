@@ -178,7 +178,7 @@ class LuckyRouter::ShapeIndex(T)
   @lone_starts : StaticArray(UInt64, 4)
 
   def initialize(routes : Array(Route(T)), literals : Enumerable(String), skip_static : Bool)
-    {% if flag?(:x86_64) && !flag?(:interpreted) %}
+    {% if (flag?(:x86_64) || flag?(:aarch64)) && !flag?(:interpreted) %}
       @direct = direct_entries(routes)
     {% end %}
     @literals = StaticTable(Bool).new(literals.map { |literal| {literal, true} })
@@ -385,7 +385,7 @@ class LuckyRouter::ShapeIndex(T)
     true
   end
 
-  {% if flag?(:x86_64) && !flag?(:interpreted) %}
+  {% if (flag?(:x86_64) || flag?(:aarch64)) && !flag?(:interpreted) %}
     # A bucket with one terminal capture or glob can answer directly after
     # comparing the literal prefix and method. Empty buckets prove a miss.
     # Collisions and ambiguous prefixes leave the normal shape plan in charge.
@@ -471,7 +471,7 @@ class LuckyRouter::ShapeIndex(T)
     percents = uninitialized StaticArray(UInt8, MAX_ESCAPES)
     percent_count = 0
     escaped.value = 0_u64
-    {% if flag?(:x86_64) && !flag?(:interpreted) %}
+    {% if (flag?(:x86_64) || flag?(:aarch64)) && !flag?(:interpreted) %}
       unless @direct.null?
         entry = direct(path, method, bounds, escaped)
         return entry unless entry.address == UNDECIDED

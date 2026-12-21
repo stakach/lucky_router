@@ -38,14 +38,16 @@ a glob. Exact static hits therefore do the same work as before. Shorter and
 longer paths take the scalar walk, as do other architectures.
 
 On x86-64 a path up to 16 bytes fits in one SSE2 load. All three tiers
-use the resulting slash mask directly for these paths.
+use the resulting slash mask directly for these paths. The same shortcut
+with NEON was slower than the NEON kernel's own short-path case on an Apple
+M4 Pro (one capture 32.5 ns against 26.6), so ARM64 does not use it.
 
-Some x86-64 lookups can skip segmentation altogether. A 128-slot table
+Some lookups can skip segmentation altogether, on x86-64 and ARM64. A 128-slot table
 groups routes by the first two bytes after the leading slash and the first
 byte of the method. An empty slot rules out a match. If a slot identifies a
 single literal prefix followed by a glob or one capture, the matcher checks
 the full prefix and method. A glob can then take the whole suffix. For a
-capture of up to 16 bytes, one SSE2 load checks for extra segments and
+capture of up to 16 bytes, one SSE2 or NEON load checks for extra segments and
 escapes. Longer captures, ambiguous escapes and collisions use the regular
 shape lookup. The table costs 1 KiB plus entries per eligible snapshot.
 Snapshots with a wildcard in either leading segment skip this table.
@@ -222,51 +224,50 @@ Method names are also compared inline rather than with `String#==`, which
 calls libc whenever the request's method is not the same object as the
 registered one.
 
-Apple M4 Pro, macOS, Crystal 1.22.1, ns/op. "Before" is the previous release
-and "Prefix jumps" is an earlier design of this change, described with the
-other alternatives below. Each figure
-is the median of nine runs in alternating order, with five samples of
-100,000 requests per run. Differences under about 1 ns are within the noise
-between runs.
+### ARM64 results
 
-| Compiled lookup | Before | Prefix jumps | Shape tables |
-|---|---:|---:|---:|
-| REST route, UUID id, `match_payload` | 58.4 | 30.9 | 21.3 |
-| REST route, UUID id, captures | 91.0 | 63.2 | 54.5 |
-| REST route, short id, `match_payload` | 55.2 | 32.3 | 22.2 |
-| REST route, short id, captures | 77.9 | 51.5 | 48.2 |
-| REST miss after the resource | 25.5 | 21.9 | 16.4 |
-| REST exact static hit | 10.7 | 9.0 | 9.4 |
-| One capture | 31.4 | 32.4 | 25.6 |
-| Two captures | 47.4 | 42.3 | 38.4 |
-| Optional segment | 31.9 | 33.2 | 25.0 |
-| Glob | 35.3 | 31.0 | 32.7 |
-| Encoded capture | 40.2 | 39.0 | 38.3 |
-| Encoded glob | 52.4 | 54.4 | 52.4 |
-| Early miss | 11.8 | 12.2 | 11.1 |
-| Late miss | 25.0 | 22.1 | 11.6 |
-| 20 captures | 455.3 | 448.8 | 389.0 |
-| Dynamic backtracking | 36.0 | 36.1 | 33.1 |
-| 24-byte compressed prefix | 7.6 | 6.5 | 6.4 |
-| 256-byte compressed prefix | 15.7 | 11.3 | 11.5 |
-| Mixed traffic | 63.6 | 61.7 | 59.0 |
+Apple M4 Pro, macOS, Crystal 1.22.1, NEON kernel, ns/op. "Before" is the
+previous release, built with the same harness. Each figure is the median of
+nine runs in alternating order, with five samples of 100,000 requests per
+run. Differences under about 1 ns are within the noise between runs.
 
-Outside the harness, an escaped id on a five-segment REST route takes 32 ns
-with `match_payload` against 81 before.
+| Compiled lookup | Before | This change |
+|---|---:|---:|
+| REST route, UUID id, `match_payload` | 59.9 | 22.0 |
+| REST route, UUID id, captures | 91.6 | 51.9 |
+| REST route, short id, `match_payload` | 55.4 | 22.9 |
+| REST route, short id, captures | 78.0 | 42.5 |
+| REST miss after the resource | 25.8 | 15.7 |
+| REST exact static hit | 10.7 | 9.6 |
+| One capture | 29.6 | 19.0 |
+| Two captures | 44.9 | 35.7 |
+| Optional segment | 31.1 | 18.8 |
+| Glob | 34.1 | 23.9 |
+| Encoded capture | 37.6 | 28.8 |
+| Encoded glob | 49.3 | 33.5 |
+| Early miss | 11.6 | 5.1 |
+| Late miss | 24.5 | 12.1 |
+| Dynamic backtracking | 36.9 | 31.0 |
+| Dynamic miss | 12.8 | 9.6 |
+| Method backtracking | 34.6 | 29.6 |
+| Method miss | 10.1 | 9.7 |
+| 20 captures, count only | 462.3 | 121.7 |
+| 100 static segments | 67.3 | 12.9 |
+| 24-byte compressed prefix | 7.5 | 7.0 |
+| 256-byte compressed prefix | 15.9 | 11.8 |
+| 256-byte indexed path | 36.6 | 10.6 |
+| Mixed traffic | 63.4 | 28.0 |
+| Shuffled | 69.8 | 31.9 |
+| Shuffled, read all values | 71.3 | 48.9 |
 
-These ARM64 measurements predate deferred capture copying. In this version
-each capture was copied into a new String, costing about 0.37 ns per byte
-allocated. Routing the 20-capture path took about 27 ns of its 389.
+No compiled case is slower beyond the noise. The 16-segment static path
+reads 9.2 ns against 8.5, and exact static hits are otherwise level or
+faster.
 
-The encoded glob case is level rather than faster. Its route is two segments
-deep, and the walk never reads the escaped tail either.
-
-The `/healthz` `match_payload` case reads 8.8 ns against 7.5 in the harness
-while its `match` twin improves from 7.9 to 7.1. The lookup is an exact
-static hit, which this change does not touch, and with a fixed path string
-it measures 5.5 to 6.9 ns against 7.0 to 7.2. Unrelated code in the same
-binary moves this case by up to 2 ns, so the harness figure comes from the
-loop around the lookup rather than the lookup.
+The terminal-prefix table accounts for the single-capture, glob and early
+miss gains: without it those cases measure 26.4, 30.6 and 10.9 ns. Deferred
+capture copying accounts for the 20-capture case, and the length-selected
+slot for the long static paths.
 
 Building a snapshot takes longer, and a large one retains more:
 
@@ -282,8 +283,7 @@ Alternatives measured and not kept:
   first design, and is what the x86-64 table above measures.
 - Prefix jumps: a table of the static prefixes that end where a node has a
   dynamic child or a glob, so that one probe replaces the walk from the root
-  to that node, with the indexed walk below it. The middle column above.
-  Routes that start with a dynamic segment gained nothing, short and encoded
+  to that node, with the indexed walk below it. Routes that start with a dynamic segment gained nothing, short and encoded
   paths took the scalar walk through one more branch, and mixed traffic was
   level.
 - Sending every path with a percent sign to the walk. Encoded captures and

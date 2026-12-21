@@ -385,6 +385,19 @@ module LuckyRouter::SIMD
       end
     end
 
+    # Scans the last bytes of a path, from `start`, in a single load. As in
+    # the kernel, the block ends at the last path byte and starts at or after
+    # the String header. Returns a bit per slash and a value that is non-zero
+    # when there is a percent sign.
+    @[AlwaysInline]
+    def self.tail_masks(path : String, start : Int32) : {UInt32, UInt32}
+      size = path.bytesize
+      raise ArgumentError.new("Invalid SIMD tail") unless size >= MIN_INDEXED && 0 <= start < size && size &- start <= 16
+      slash, percent = masks16(path.to_unsafe + size - 16)
+      shift = 16 &- (size &- start)
+      {slash.unsafe_shr(shift).to_u32!, percent.unsafe_shr(shift.unsafe_shl(2)) == 0 ? 0_u32 : 1_u32}
+    end
+
     # 0x01 to 0x80 in each eight bytes: the bit a matching byte keeps.
     BITS = 0x8040201008040201_u64
 

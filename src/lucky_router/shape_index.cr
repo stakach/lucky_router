@@ -49,15 +49,13 @@ class LuckyRouter::ShapeIndex(T)
       @depth = @parts.size
       @shape = {!@glob.nil?, @parts.size, @parts.size <= MAX_SEGMENTS ? ~statics : 0_u64}
       @deferred_layout = @layout unless @glob
-      {% if flag?(:x86_64) && !flag?(:interpreted) %}
-        # A pair can also share one block instead of copying two strings.
-        # Keep the names in unwind order, including a terminal glob first.
-        if slots.size + (@glob ? 1 : 0) == 2
-          first = @glob || slots.last
-          second = slots.first
-          @deferred_layout = {first[0] => first[1], second[0] => second[1]} if first[1] != second[1]
-        end
-      {% end %}
+      # A pair can also share one block instead of copying two strings.
+      # Keep the names in unwind order, including a terminal glob first.
+      if slots.size + (@glob ? 1 : 0) == 2
+        first = @glob || slots.last
+        second = slots.first
+        @deferred_layout = {first[0] => first[1], second[0] => second[1]} if first[1] != second[1]
+      end
     end
 
     def static? : Bool

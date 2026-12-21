@@ -36,6 +36,13 @@ module LuckyRouter::ByteHash
     mix(length.to_u64! ^ key, K1)
   end
 
+  # A hash of a length and four of a key's bytes. The length sits above the
+  # sample, so two keys share an input only when they share both.
+  @[AlwaysInline]
+  def self.hash(length : Int32, sample : UInt32, key : UInt64) : UInt64
+    mix((length.to_u64!.unsafe_shl(32) | sample) ^ key, K1)
+  end
+
   @[AlwaysInline]
   private def self.mix(left : UInt64, right : UInt64) : UInt64
     product = left.to_u128! &* right.to_u128!
@@ -185,15 +192,10 @@ struct LuckyRouter::StaticIndex(T)
   @max_length = -1
   @unique_long_lengths = true
   @salt = ByteHash::K0
-  {% if flag?(:x86_64) %}
-    # One four-byte sample offset per short key length, or a sentinel.
-    ABSENT   = -2_i8
-    FULL_KEY = -1_i8
-    @offsets = StaticArray(Int8, PathSegment::LONG).new(ABSENT)
-  {% else %}
-    # Bit n is set when a key of n bytes exists. Bit 63 covers longer keys.
-    @lengths = 0_u64
-  {% end %}
+  # One four-byte sample offset per short key length, or a sentinel.
+  ABSENT   = -2_i8
+  FULL_KEY = -1_i8
+  @offsets = StaticArray(Int8, PathSegment::LONG).new(ABSENT)
 
   def initialize
     @entries = Pointer(Entry(T)).malloc(1)
@@ -201,9 +203,7 @@ struct LuckyRouter::StaticIndex(T)
 
   def initialize(routes : Hash(String, Hash(String, T)))
     count = routes.sum(&.[1].size)
-    {% if flag?(:x86_64) %}
-      choose_offsets(routes)
-    {% end %}
+    choose_offsets(routes)
     # A long length can stand in for the hash when it picks out one path.
     lengths = Hash(Int32, String).new
     routes.each_value do |paths|
@@ -225,9 +225,6 @@ struct LuckyRouter::StaticIndex(T)
           index = (index &+ 1) & @mask
         end
         @entries[index] = Entry(T).new(tag(hash), method.bytesize, path, word(method), method, payload)
-        {% unless flag?(:x86_64) %}
-          @lengths |= 1_u64 << Math.min(length, 63)
-        {% end %}
         @max_length = length if length > @max_length
       end
     end
@@ -294,11 +291,7 @@ struct LuckyRouter::StaticIndex(T)
     length = path.bytesize
     return if length > @max_length
     return lookup_long(method, path) if length >= PathSegment::LONG
-    {% if flag?(:x86_64) %}
-      return if @offsets.unsafe_fetch(length) == ABSENT
-    {% else %}
-      return if @lengths.bit(length) == 0
-    {% end %}
+    return if @offsets.unsafe_fetch(length) == ABSENT
     word = word(method)
     hash = short_hash(word, path.to_unsafe, length)
     index = hash.to_i32! & @mask
@@ -344,13 +337,11 @@ struct LuckyRouter::StaticIndex(T)
 
   @[AlwaysInline]
   private def short_hash(word : UInt64, pointer : UInt8*, length : Int32) : UInt64
-    {% if flag?(:x86_64) %}
-      offset = @offsets.unsafe_fetch(length)
-      if offset >= 0
-        sample = read(pointer + offset, UInt32)
-        return ByteHash.hash(length, key(word) ^ sample)
-      end
-    {% end %}
+    offset = @offsets.unsafe_fetch(length)
+    if offset >= 0
+      sample = read(pointer + offset, UInt32)
+      return ByteHash.hash(length, sample, key(word))
+    end
     ByteHash.hash(pointer, length, key(word))
   end
 

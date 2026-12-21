@@ -131,7 +131,7 @@ class LuckyRouter::CompiledMatcher(T)
   # suffix identify the winner. A slash mask locates the end of the
   # capture. The remaining slashes are part of the key.
   private class SuffixIndex(T)
-    MAX_PATH = {{ flag?(:x86_64) ? 32 : 16 }}
+    MAX_PATH = 32
 
     def self.build(routes : Array(ShapeIndex::Route(T)), skip_static : Bool) : self?
       entries = Hash(String, Hash(String, Tuple(String, T))).new
@@ -144,13 +144,11 @@ class LuckyRouter::CompiledMatcher(T)
           next
         end
         unless literal_suffix?(route)
-          {% if flag?(:x86_64) %}
-            # A route requiring another segment cannot compete for /:id/foo.
-            if route.depth > 3 || (route.glob && route.depth == 3)
-              single_segment_only = true
-              next
-            end
-          {% end %}
+          # A route requiring another segment cannot compete for /:id/foo.
+          if route.depth > 3 || (route.glob && route.depth == 3)
+            single_segment_only = true
+            next
+          end
           return
         end
 
@@ -181,38 +179,41 @@ class LuckyRouter::CompiledMatcher(T)
 
     @[AlwaysInline]
     private def lookup(method : String, path : String, & : -> NoReturn) : Tuple(String, T, Int32, Bool)?
-      slashes = percents = 0_u32
+      slashes = 0_u32
+      last_escape = -1
+      escaped = false
       bytes = path.to_unsafe
       {% if flag?(:x86_64) %}
         slashes, percents = SIMD.short_masks(path)
-        yield unless slashes & 1 == 1
-        slashes >>= 1
+        escaped = percents != 0
       {% else %}
-        slashes, percents = SIMD.tail_masks(path, 1)
-        yield unless percents == 0 && bytes[0] == PathSegment::SLASH
+        slashes, last_escape = SIMD.short_marks(path)
+        escaped = last_escape >= 0
       {% end %}
+      yield unless slashes & 1 == 1
+      slashes >>= 1
       # A zero mask gives 32, past the end of any eligible path.
       length = slashes.trailing_zeros_count
       start = length &+ 1
       size = path.bytesize
       size &-= 1 if bytes[size &- 1] == PathSegment::SLASH
-      {% if flag?(:x86_64) %}
-        # An escape in the capture is harmless unless a static route could
-        # win after decoding or the scanner could skip the slash itself.
-        if percents != 0
+      # An escape in the capture is harmless unless a static route could
+      # win after decoding or the scanner could skip the slash itself.
+      if escaped
+        {% if flag?(:x86_64) %}
           last_escape = 31 &- percents.leading_zeros_count
-          yield if @has_static || last_escape &+ 3 > start
-        end
-        if @single_segment_only
-          # Ignore a trailing delimiter, which is already outside size.
-          rest = slashes & (slashes &- 1)
-          yield if rest.trailing_zeros_count &+ 1 < size
-        end
-      {% end %}
+        {% end %}
+        yield if @has_static || last_escape &+ 3 > start
+      end
+      if @single_segment_only
+        # Ignore a trailing delimiter, which is already outside size.
+        rest = slashes & (slashes &- 1)
+        yield if rest.trailing_zeros_count &+ 1 < size
+      end
       return if start >= size
       suffix = Bytes.new(bytes + start, size &- start, read_only: true)
       if hit = @table.lookup(method, suffix)
-        {hit[0], hit[1], length, percents != 0}
+        {hit[0], hit[1], length, escaped}
       end
     end
 

@@ -51,3 +51,9 @@ jobs:
         run: crystal spec
         env:
           LUCKY_ROUTER_SIMD: scalar
+      # An unoptimised build keeps every value on the stack, so the registers
+      # the x86-64 kernels declare as clobbered are only tested when the
+      # optimiser may hold wide values in them across a kernel.
+      - name: Run SIMD clobber tests in a release build
+        if: runner.arch == 'X64'
+        run: crystal spec spec/simd_clobber_spec.cr --release --mcpu native

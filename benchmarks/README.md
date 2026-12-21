@@ -120,13 +120,13 @@ single capture followed by literals, the suffix can contain several
 segments. A final empty literal needs the shape tables because the
 lookup strips a trailing slash.
 
-On x86-64, routes that require more segments can coexist with this table.
-For example, `/:locale/files/*:rest` cannot match `/en/about`, so a
+Routes that require more segments can coexist with this table. For
+example, `/:locale/files/*:rest` cannot match `/en/about`, so a
 single-segment suffix still decides that lookup. Longer suffixes in such
-snapshots use the shape tables. The x86-64 shortcut covers paths of 4 to
-32 bytes. It can decode escapes confined to the capture when no static
-route could win after decoding and the scanner cannot skip the delimiter.
-NEON uses the shortcut for unescaped paths of 4 to 16 bytes.
+snapshots use the shape tables. The shortcut covers paths of 4 to 32
+bytes, in one or two 16-byte loads. It can decode escapes confined to the
+capture when no static route could win after decoding and the scanner
+cannot skip the delimiter.
 
 Times in ns/op on a Ryzen AI 9 HX 375 running Linux and Crystal 1.22.0.
 The same release harness ran on one pinned CPU with automatic SIMD selection
@@ -148,12 +148,12 @@ change, and five for main (`71e6f92`).
 | REST exact static hit | 8.4 | 9.3 | 8.4 |
 | REST UUID, `match_payload` | 54.3 | 29.7 | 29.9 |
 
-ARM64 uses the same table through a NEON load, with the probe kept out of
-line. Inlined into the lookup that every request shares, as on x86-64, it
-cost exact static hits on an Apple M4 Pro up to 1 ns (a 32-byte static path
-went from 5.0 to 6.0 ns). Out of line, static hits are unchanged and the
-leading-capture cases pay under 1 ns for the call (dynamic miss 3.5 ns
-against 2.7). The [ARM64 results](#arm64-results) include these cases.
+ARM64 uses the same table and rules through NEON loads, with the probe
+kept out of line. Inlined into the lookup that every request shares, as on
+x86-64, it cost exact static hits on an Apple M4 Pro up to 1 ns (a 32-byte
+static path went from 5.0 to 6.0 ns). Out of line, static hits are
+unchanged and the leading-capture cases pay under 1 ns for the call. The
+[ARM64 results](#arm64-results) include these cases.
 
 ### x86-64 mixed traffic
 
@@ -169,16 +169,17 @@ glob, the match now saves two byte offsets per value. It retains the
 immutable request path (at most 255 bytes) and caches strings as they are
 read. Repeated names share a slot, with the outermost capture winning.
 Reading every value still pays for those strings as well as the offsets.
-On x86-64, two captures with distinct names on an unescaped indexed path
+Two captures with distinct names on an unescaped indexed path
 also share one block of offsets and cached values. This includes a leading
 capture followed by a glob. Reading both values allocates the two strings
 in addition to the block. Copies of one to three bytes use inline stores.
 
-For static keys of 4 to 63 bytes on x86-64, the snapshot looks for four
+For static keys of 4 to 63 bytes, the snapshot looks for four
 consecutive bytes that distinguish all paths of each length. It starts
 at the end and moves toward the front for routes with a shared suffix.
-Lookup hashes the method, length and selected bytes, falling back to the
-full byte hash when no such window exists. Both cases compare the entire
+Lookup hashes the method, length and selected bytes, with the length kept
+in separate bits from the bytes, and falls back to the full byte hash when
+no such window exists. Both cases compare the entire
 key before returning a hit.
 
 Long static keys (64 bytes and up) can use their length to select a slot
@@ -353,63 +354,59 @@ run. Differences under about 1 ns are within the noise between runs.
 
 | Compiled lookup | Before | This change |
 |---|---:|---:|
-| REST route, UUID id, `match_payload` | 60.1 | 20.2 |
-| REST route, UUID id, captures | 94.6 | 50.5 |
-| REST route, short id, `match_payload` | 55.4 | 22.0 |
-| REST route, short id, captures | 81.1 | 38.1 |
-| REST miss after the resource | 25.9 | 13.4 |
-| REST exact static hit | 10.8 | 8.2 |
-| REST exact static hit, `match_payload` | 9.9 | 8.0 |
-| Static, one segment | 5.1 | 4.4 |
-| Static, five segments | 5.6 | 4.5 |
-| Static, 16 segments | 9.2 | 7.2 |
-| `/healthz` | 8.1 | 4.6 |
-| One capture | 30.7 | 18.1 |
-| Two captures | 47.5 | 32.8 |
-| Optional segment | 32.2 | 19.0 |
-| Glob | 35.8 | 22.8 |
-| Encoded capture | 38.1 | 28.1 |
-| Encoded glob | 52.3 | 33.0 |
-| Early miss | 12.3 | 4.0 |
-| Late miss | 25.3 | 11.5 |
-| Dynamic backtracking | 36.7 | 22.6 |
-| Dynamic miss | 13.0 | 3.5 |
-| Method backtracking | 36.2 | 21.1 |
-| Method miss | 10.5 | 4.8 |
-| Leading capture, 20-byte value | 43.9 | 37.9 |
-| Leading capture, 20-byte value, miss | 16.8 | 9.7 |
-| Leading capture, escaped value | 41.0 | 45.1 |
-| Leading captures with a two-capture sibling | 451.9 | 30.7 |
-| Leading captures with a two-capture sibling, miss | 361.9 | 9.1 |
-| Leading captures with a glob sibling | 37.0 | 30.8 |
-| Leading captures with a glob sibling, miss | 12.7 | 9.1 |
-| Method siblings with a two-capture route | 36.8 | 30.3 |
-| Method siblings with a two-capture route, miss | 10.4 | 9.2 |
-| `/:locale/about` | 27.1 | 21.1 |
-| `/:locale/users/:id` | 44.6 | 33.3 |
-| `/:locale/posts/:id/comments/:comment_id` | 87.6 | 30.9 |
-| `/:locale/files/*:rest` | 47.2 | 41.8 |
-| `/:locale/…` miss | 16.8 | 9.4 |
-| 20 captures, count only | 472.1 | 109.7 |
-| 100 static segments | 68.3 | 12.3 |
-| 24-byte compressed prefix | 7.7 | 7.2 |
-| 256-byte compressed prefix | 16.2 | 12.1 |
-| 256-byte indexed path | 37.1 | 9.4 |
-| Mixed traffic | 63.7 | 25.5 |
-| Shuffled | 69.6 | 30.1 |
-| Shuffled, read all values | 72.1 | 46.7 |
+| REST route, UUID id, `match_payload` | 60.0 | 20.4 |
+| REST route, UUID id, captures | 91.9 | 47.8 |
+| REST route, short id, `match_payload` | 55.8 | 19.5 |
+| REST route, short id, captures | 79.7 | 38.0 |
+| REST miss after the resource | 25.7 | 13.4 |
+| REST exact static hit | 10.7 | 6.2 |
+| REST exact static hit, `match_payload` | 9.8 | 5.8 |
+| Static, one segment | 5.1 | 3.6 |
+| Static, five segments | 5.5 | 4.0 |
+| Static, 16 segments | 9.2 | 5.4 |
+| `/healthz` | 8.1 | 4.0 |
+| One capture | 30.5 | 18.4 |
+| Two captures | 46.2 | 27.1 |
+| Optional segment | 31.5 | 19.0 |
+| Glob | 34.4 | 23.8 |
+| Encoded capture | 38.6 | 28.5 |
+| Encoded glob | 50.5 | 33.5 |
+| Early miss | 12.3 | 4.3 |
+| Late miss | 25.6 | 12.0 |
+| Dynamic backtracking | 37.1 | 23.1 |
+| Dynamic miss | 13.0 | 3.9 |
+| Method backtracking | 35.7 | 20.6 |
+| Method miss | 10.4 | 6.3 |
+| Leading capture, 20-byte value | 44.4 | 28.6 |
+| Leading capture, 20-byte value, miss | 16.8 | 4.2 |
+| Leading capture, escaped value | 41.4 | 31.1 |
+| Leading captures with a two-capture sibling | 450.9 | 22.4 |
+| Leading captures with a two-capture sibling, miss | 358.4 | 4.0 |
+| Leading captures with a glob sibling | 35.5 | 23.0 |
+| Leading captures with a glob sibling, miss | 13.1 | 4.0 |
+| Method siblings with a two-capture route | 36.7 | 22.2 |
+| Method siblings with a two-capture route, miss | 10.1 | 6.3 |
+| `/:locale/about` | 26.5 | 12.9 |
+| `/:locale/users/:id` | 45.4 | 29.1 |
+| `/:locale/posts/:id/comments/:comment_id` | 87.8 | 33.2 |
+| `/:locale/files/*:rest` | 47.0 | 31.9 |
+| `/:locale/…` miss | 17.0 | 5.2 |
+| 20 captures, count only | 477.7 | 107.4 |
+| 100 static segments | 67.6 | 11.8 |
+| 24-byte compressed prefix | 7.6 | 7.1 |
+| 256-byte compressed prefix | 16.0 | 11.9 |
+| 256-byte indexed path | 37.0 | 8.4 |
+| Mixed traffic | 64.1 | 25.5 |
+| Shuffled | 70.4 | 29.9 |
+| Shuffled, read all values | 72.8 | 48.8 |
 
-Every compiled case in the harness but one is faster than before. An escaped
-value in a leading capture reads 4 ns slower here and level in a standalone
-build of the same case (41.7 ns against 41.5). The rows from "Leading capture,
-20-byte value" to the `/:locale` miss are lookups that the suffix table does
-not answer.
+Every compiled case in the harness is faster than before.
 
 The terminal-prefix table accounts for most of the single-capture, glob and
-early miss gains, the suffix table for the backtracking and miss cases
-whose routes start with a capture, deferred capture copying for the
-20-capture case, the length-selected slot for the long static paths, and the
-single static table for the exact static hits.
+early miss gains, the suffix table for the cases whose routes start with a
+capture, deferred capture copying for the two-capture and 20-capture cases,
+the length-selected slot for the long static paths, and the single static
+table with sampled keys for the exact static hits.
 
 Building a snapshot takes longer, and a large one retains more:
 

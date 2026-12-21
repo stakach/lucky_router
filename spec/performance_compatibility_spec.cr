@@ -725,6 +725,19 @@ describe LuckyRouter::StaticIndex do
     end
   end
 
+  it "finds keys whose lengths and sampled bytes differ by the same bits" do
+    # 5 ^ 6 is 3, and so is 'a' ^ 'b': hashing length ^ sample would give
+    # these two keys one hash whatever the salt.
+    paths = {"/aend" => 1, "/xbend" => 2, "/bend" => 3, "/xaend" => 4}
+    index = LuckyRouter::StaticIndex(Int32).new({"get" => paths})
+    paths.each do |path, payload|
+      index.lookup("get", path.dup).should eq(payload)
+      index.lookup("get", path.to_slice).should eq(payload)
+    end
+    index.lookup("get", "/cend").should be_nil
+    index.lookup("get", "/xcend").should be_nil
+  end
+
   it "falls back to the full hash when no four-byte window distinguishes the paths" do
     paths = {"/a/shared/x" => 1, "/a/shared/y" => 2, "/b/shared/x" => 3}
     index = LuckyRouter::StaticIndex(Int32).new({"get" => paths})

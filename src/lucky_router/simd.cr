@@ -416,6 +416,35 @@ module LuckyRouter::SIMD
       {slash.unsafe_shr(shift).to_u32!, percent.unsafe_shr(shift.unsafe_shl(2)) == 0 ? 0_u32 : 1_u32}
     end
 
+    # A bit per slash in a path of 4 to 32 bytes, and the offset of its last
+    # percent sign, or -1 without one. Up to 16 bytes take one load, as in
+    # `tail_masks`. Longer paths take two, one at each end, and both copies
+    # of a mark in the overlap land on the same bit.
+    @[AlwaysInline]
+    def self.short_marks(path : String) : {UInt32, Int32}
+      size = path.bytesize
+      raise ArgumentError.new("Invalid SIMD path") unless MIN_INDEXED <= size <= 32
+      bytes = path.to_unsafe
+      if size <= 16
+        slash, percent = masks16(bytes + size - 16)
+        shift = 16 &- size
+        {slash.unsafe_shr(shift).to_u32!, last_mark(percent.unsafe_shr(shift.unsafe_shl(2)))}
+      else
+        shift = size &- 16
+        low, percent_low = masks16(bytes)
+        high, percent_high = masks16(bytes + shift)
+        last = percent_high == 0 ? last_mark(percent_low) : last_mark(percent_high) &+ shift
+        {(low | high.unsafe_shl(shift)).to_u32!, last}
+      end
+    end
+
+    # The offset of the last marked byte in a mask of four bits per byte, or
+    # -1 for an empty mask.
+    @[AlwaysInline]
+    private def self.last_mark(marks : UInt64) : Int32
+      (63 &- marks.leading_zeros_count).unsafe_shr(2)
+    end
+
     # 0x01 to 0x80 in each eight bytes: the bit a matching byte keeps.
     BITS = 0x8040201008040201_u64
 

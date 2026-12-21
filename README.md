@@ -63,8 +63,8 @@ Compiled lookups return a `CompiledMatch` with read-only `CompiledParams`.
 Parameters support hash-style lookup, `fetch`, and iteration. For an
 unescaped indexed path with more than two distinct parameters and no glob,
 the result keeps the path (at most 255 bytes) and copies each value on
-first access. On x86-64 this also applies to two captures with distinct
-names, including a capture followed by a glob. Reading `size`, `keys` or
+first access. This also applies to two captures with distinct names,
+including a capture followed by a glob. Reading `size`, `keys` or
 `has_key?` doesn't copy values. Use `params.to_h` when an API requires a
 `Hash(String, String)` or you need a mutable copy.
 

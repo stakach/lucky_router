@@ -684,6 +684,25 @@ describe LuckyRouter::StaticIndex do
     index.lookup("axcye", "/a").should eq(:second)
     index.lookup("axcye", "/b").should be_nil
     index.lookup("azcze", "/a").should be_nil
+
+    # Methods longer than a word that end alike, and one that differs from a
+    # shorter one only by a leading zero byte.
+    index = LuckyRouter::StaticIndex(Symbol).new({
+      "A-LONGMETHOD" => {"/a" => :first}, "B-LONGMETHOD" => {"/a" => :second},
+      "get" => {"/a" => :get}, "12345678" => {"/a" => :word}, "" => {"/a" => :empty},
+    })
+    index.lookup("A-LONGMETHOD".dup, "/a").should eq(:first)
+    index.lookup("B-LONGMETHOD".dup, "/a").should eq(:second)
+    index.lookup("C-LONGMETHOD", "/a").should be_nil
+    index.lookup("LONGMETHOD", "/a").should be_nil
+    index.lookup("get".dup, "/a").should eq(:get)
+    index.lookup("\0get", "/a").should be_nil
+    index.lookup("et", "/a").should be_nil
+    index.lookup("12345678".dup, "/a").should eq(:word)
+    index.lookup("2345678", "/a").should be_nil
+    index.lookup("012345678", "/a").should be_nil
+    index.lookup("", "/a").should eq(:empty)
+    index.lookup("\0", "/a").should be_nil
   end
 
   it "finds nothing when empty" do

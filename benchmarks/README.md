@@ -236,7 +236,9 @@ itself. A slot holds the tag, length, key, method and payload, so a hit
 waits on three loads: the snapshot, the slot and the key's bytes. The
 method changes the key the path is hashed with, which is ready before the
 path's bytes are and so adds nothing to the wait. A hit still compares the
-whole method name and every byte of the path.
+whole method name and every byte of the path: a method of up to eight bytes
+as one integer, and the path in whole words, the last of which overlaps the
+one before.
 
 Keys in a small table can land next to each other by chance, and a lookup
 that has to step past a neighbour costs 1 to 2 ns more. Requests cannot

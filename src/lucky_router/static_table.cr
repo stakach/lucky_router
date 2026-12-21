@@ -170,7 +170,9 @@ end
 # table is laid out with several salts and keeps the one that leaves the
 # fewest keys away from their first slot.
 struct LuckyRouter::StaticIndex(T)
-  private record Entry(T), tag : UInt32, length : Int32, key : String, method : String, payload : T
+  # `word` is the method's last eight bytes, or all of a shorter one, so that
+  # most methods compare as one integer.
+  private record Entry(T), tag : UInt32, method_size : Int32, key : String, word : UInt64, method : String, payload : T
 
   # Salts tried for a table of up to `SALT_BUDGET / SALTS` keys; a larger
   # table tries fewer, down to one, so that building it stays linear.
@@ -207,12 +209,12 @@ struct LuckyRouter::StaticIndex(T)
     routes.each do |method, paths|
       paths.each do |path, payload|
         length = path.bytesize
-        hash = hash(method, path.to_unsafe, length)
+        hash = hash(word(method), path.to_unsafe, length)
         index = hash.to_i32! & @mask
         while @entries[index].tag != 0
           index = (index &+ 1) & @mask
         end
-        @entries[index] = Entry(T).new(tag(hash), length, path, method, payload)
+        @entries[index] = Entry(T).new(tag(hash), method.bytesize, path, word(method), method, payload)
         @lengths |= 1_u64 << Math.min(length, 63)
         @max_length = length if length > @max_length
       end
@@ -238,7 +240,7 @@ struct LuckyRouter::StaticIndex(T)
     total = 0
     routes.each do |method, paths|
       paths.each_key do |path|
-        index = hash(method, path.to_unsafe, path.bytesize).to_i32! & @mask
+        index = hash(word(method), path.to_unsafe, path.bytesize).to_i32! & @mask
         while used[index] == 1
           index = (index &+ 1) & @mask
           total += 1
@@ -254,11 +256,12 @@ struct LuckyRouter::StaticIndex(T)
     length = path.bytesize
     return if length > @max_length || (@lengths >> Math.min(length, 63)) & 1 == 0
     return lookup_long(method, path) if length >= PathSegment::LONG
-    hash = ByteHash.hash(path.to_unsafe, length, key(method))
+    word = word(method)
+    hash = ByteHash.hash(path.to_unsafe, length, key(word))
     index = hash.to_i32! & @mask
     while (entry = @entries + index).value.tag != 0
-      if entry.value.tag == tag(hash) && entry.value.length == length && same_method?(entry.value.method, method) &&
-         PathSegment.same_bytes?(entry.value.key.to_unsafe, path.to_unsafe, length)
+      if entry.value.tag == tag(hash) && same_method?(entry, method, word) && entry.value.key.bytesize == length &&
+         same?(entry.value.key.to_unsafe, path.to_unsafe, length)
         return entry.value.payload
       end
       index = (index &+ 1) & @mask
@@ -271,10 +274,11 @@ struct LuckyRouter::StaticIndex(T)
   @[NoInline]
   protected def lookup_long(method : String, path : String) : T?
     length = path.bytesize
-    hash = hash(method, path.to_unsafe, length)
+    word = word(method)
+    hash = hash(word, path.to_unsafe, length)
     index = hash.to_i32! & @mask
     while (entry = @entries + index).value.tag != 0
-      if entry.value.tag == tag(hash) && entry.value.length == length && same_method?(entry.value.method, method) &&
+      if entry.value.tag == tag(hash) && same_method?(entry, method, word) && entry.value.key.bytesize == length &&
          PathSegment.same_long?(entry.value.key.to_unsafe, path.to_unsafe, length)
         return entry.value.payload
       end
@@ -285,11 +289,11 @@ struct LuckyRouter::StaticIndex(T)
 
   # The probe still checks the length and compares every byte of a long key.
   @[AlwaysInline]
-  private def hash(method : String, pointer : UInt8*, length : Int32) : UInt64
+  private def hash(word : UInt64, pointer : UInt8*, length : Int32) : UInt64
     if length >= PathSegment::LONG && @unique_long_lengths
-      ByteHash.hash(length, key(method))
+      ByteHash.hash(length, key(word))
     else
-      ByteHash.hash(pointer, length, key(method))
+      ByteHash.hash(pointer, length, key(word))
     end
   end
 
@@ -298,21 +302,59 @@ struct LuckyRouter::StaticIndex(T)
     (hash >> 32).to_u32! | 1_u32
   end
 
-  # The salt, changed by the method. A hit compares the whole name, so this
-  # only has to differ between the few methods an application uses. It is
-  # ready before the path's bytes are, so it adds nothing to a lookup's wait.
+  # The last eight bytes of a method, or all of a shorter one. The load ends
+  # at the method's last byte, so for a short method it starts inside the
+  # String's own header, and those bytes are shifted out.
   @[AlwaysInline]
-  private def key(method : String) : UInt64
+  private def word(method : String) : UInt64
     size = method.bytesize
-    return @salt if size == 0
-    bytes = method.to_unsafe
-    seed = bytes[0].to_u64! | bytes[size.unsafe_shr(1)].to_u64!.unsafe_shl(8) | bytes[size &- 1].to_u64!.unsafe_shl(16) | size.to_u64!.unsafe_shl(24)
-    @salt ^ (seed &* ByteHash::K1)
+    word = uninitialized UInt64
+    pointerof(word).as(UInt8*).copy_from(method.to_unsafe + size - 8, 8)
+    size >= 8 ? word : word.unsafe_shr(8).unsafe_shr(56 &- size.unsafe_shl(3))
+  end
+
+  # The salt, changed by the method. It is ready before the path's bytes
+  # are, so it adds nothing to a lookup's wait.
+  @[AlwaysInline]
+  private def key(word : UInt64) : UInt64
+    @salt ^ (word &* ByteHash::K1)
   end
 
   @[AlwaysInline]
-  private def same_method?(name : String, method : String) : Bool
-    name.same?(method) || (name.bytesize == method.bytesize && PathSegment.same_bytes?(name.to_unsafe, method.to_unsafe, name.bytesize))
+  private def same_method?(entry : Pointer(Entry(T)), method : String, word : UInt64) : Bool
+    entry.value.word == word && entry.value.method_size == method.bytesize && (method.bytesize <= 8 || same_long_method?(entry.value.method, method))
+  end
+
+  @[NoInline]
+  private def same_long_method?(name : String, method : String) : Bool
+    name == method
+  end
+
+  # Whole words, the last of which overlaps the one before, so that a path
+  # compares without a byte loop.
+  @[AlwaysInline]
+  private def same?(left : UInt8*, right : UInt8*, size : Int32) : Bool
+    if size >= 8
+      index = 0
+      while index &+ 8 < size
+        return false unless read(left + index, UInt64) == read(right + index, UInt64)
+        index &+= 8
+      end
+      read(left + (size &- 8), UInt64) == read(right + (size &- 8), UInt64)
+    elsif size >= 4
+      read(left, UInt32) == read(right, UInt32) && read(left + (size &- 4), UInt32) == read(right + (size &- 4), UInt32)
+    elsif size > 0
+      left[0] == right[0] && left[size.unsafe_shr(1)] == right[size.unsafe_shr(1)] && left[size &- 1] == right[size &- 1]
+    else
+      true
+    end
+  end
+
+  @[AlwaysInline]
+  private def read(pointer : UInt8*, type : U.class) : U forall U
+    value = uninitialized U
+    pointerof(value).as(UInt8*).copy_from(pointer, sizeof(U))
+    value
   end
 end
 

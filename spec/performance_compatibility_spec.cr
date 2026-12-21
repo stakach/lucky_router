@@ -124,6 +124,35 @@ describe "allocation-conscious matching" do
         end
       end
 
+      it "selects leading captures by method and suffix without changing priority" do
+        router = LuckyRouter::Matcher(Int32).new
+        100.times { |i| router.add("get", "/:param#{i}/end#{i}", i + 1) }
+        router.add("post", "/:other/end99", 101)
+        router.add("get", "/:item/a//b", 102)
+        router.add("get", "/:item/longer-than-a-block", 103)
+        router.add("get", "/fixed/end99", 104)
+        # Bypass the duplicate route check to exercise sibling priority.
+        router.root.process_parts(LuckyRouter::PathPart.split_path("/:later/end99"), "get", 105)
+        compiled = router.compile(simd: tier)
+        paths = [
+          "/value/end99", "/value/end99/", "/value/end99//", "//end99", "/end99",
+          "value/end99", "/value/", "/missing", "/value/end98", "/value/end100",
+          "/x/a//b", "/x/a/b", "/x/longer-than-a-block", "/é/end99",
+          "/fixed/end99", "/%66ixed/end99", "/a%2Fb/end99", "/a%/b/end99",
+          "/x/%65nd99", "/x/end%39%39", "/x/end99%/", "/x/END99",
+        ]
+        (0..18).each { |size| paths << "/" + "x" * size + "/end99" }
+        paths.each do |path|
+          ["get".dup, "head", "post", "delete"].each do |method|
+            expected = router.match(method, path)
+            actual = compiled.match(method, path)
+            actual.try(&.payload).should eq(expected.try(&.payload)), "#{method} #{path}"
+            actual.try(&.params.to_a).should eq(expected.try(&.params.to_a)), "#{method} #{path}"
+            compiled.match_payload(method, path).should eq(expected.try(&.payload)), "#{method} #{path}"
+          end
+        end
+      end
+
       it "finds captures across unaligned scan blocks" do
         router = LuckyRouter::Matcher(Symbol).new
         router.add("get", "/users/:id/details", :show)

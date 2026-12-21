@@ -252,7 +252,7 @@ struct LuckyRouter::StaticIndex(T)
   end
 
   @[AlwaysInline]
-  def lookup(method : String, path : String) : T?
+  def lookup(method : String, path : String | Bytes) : T?
     length = path.bytesize
     return if length > @max_length || (@lengths >> Math.min(length, 63)) & 1 == 0
     return lookup_long(method, path) if length >= PathSegment::LONG
@@ -272,7 +272,7 @@ struct LuckyRouter::StaticIndex(T)
   # Long keys compare through libc out of line, so that call does not cost
   # the short path its registers.
   @[NoInline]
-  protected def lookup_long(method : String, path : String) : T?
+  protected def lookup_long(method : String, path : String | Bytes) : T?
     length = path.bytesize
     word = word(method)
     hash = hash(word, path.to_unsafe, length)

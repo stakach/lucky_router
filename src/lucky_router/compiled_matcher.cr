@@ -12,6 +12,10 @@ class LuckyRouter::CompiledMatcher(T)
   @shapes : ShapeIndex(T)?
   @kernel : SIMD::Kernel
 
+  {% if flag?(:x86_64) && !flag?(:interpreted) %}
+    @suffixes : SuffixIndex(T)?
+  {% end %}
+
   # The vector tier this snapshot indexes request paths with.
   def simd : SIMD::Tier
     @kernel.tier
@@ -24,6 +28,9 @@ class LuckyRouter::CompiledMatcher(T)
       routes = [] of ShapeIndex::Route(T)
       literals = Set(String).new
       @root.collect_routes([] of String?, [] of Node::Slot, routes, literals)
+      {% if flag?(:x86_64) && !flag?(:interpreted) %}
+        @suffixes = SuffixIndex(T).build(routes, static_index)
+      {% end %}
       @shapes = ShapeIndex(T).new(routes, literals, skip_static: static_index)
     end
     if static_index
@@ -78,6 +85,11 @@ class LuckyRouter::CompiledMatcher(T)
 
   private def walk_match(method : String, path : String) : CompiledMatch(T)?
     if (shapes = @shapes) && path.bytesize >= SIMD::MIN_INDEXED
+      {% if flag?(:x86_64) && !flag?(:interpreted) %}
+        if (suffixes = @suffixes) && path.bytesize <= SuffixIndex::MAX_PATH
+          return suffixes.match(method, path) { shape_match(shapes, method, path) }
+        end
+      {% end %}
       return shape_match(shapes, method, path)
     end
     trie_match(method, path)
@@ -85,9 +97,81 @@ class LuckyRouter::CompiledMatcher(T)
 
   private def walk_payload(method : String, path : String) : T?
     if (shapes = @shapes) && path.bytesize >= SIMD::MIN_INDEXED
+      {% if flag?(:x86_64) && !flag?(:interpreted) %}
+        if (suffixes = @suffixes) && path.bytesize <= SuffixIndex::MAX_PATH
+          return suffixes.match_payload(method, path) { shape_payload(shapes, method, path) }
+        end
+      {% end %}
       return shape_payload(shapes, method, path)
     end
     @root.find_path_payload(path, 0, method)
+  end
+
+  # For tables of /:capture/literal/... routes, the method and the entire
+  # suffix identify the winner. One SSE2 mask locates the end of the
+  # capture. The remaining slashes are part of the key.
+  private class SuffixIndex(T)
+    MAX_PATH = 16
+
+    def self.build(routes : Array(ShapeIndex::Route(T)), skip_static : Bool) : self?
+      entries = Hash(String, Hash(String, Tuple(String, T))).new
+      routes.each do |route|
+        # Exact static hits have already returned before this lookup.
+        next if skip_static && route.static?
+        return if route.glob || route.depth < 3 || route.captures.size != 1
+        return unless route.parts[0] == "" && route.parts[1].nil? && route.indexable?
+        # We strip one trailing delimiter. A final empty literal would
+        # require one, so leave that table to the normal shape lookup.
+        return if route.parts.last == ""
+
+        # Removing the capture leaves the slash that starts the suffix.
+        # At least the initial slash precedes it, even for an empty value.
+        key = route.key
+        next if key.bytesize >= MAX_PATH
+        paths = entries[route.method] ||= Hash(String, Tuple(String, T)).new
+        # Routes are in trie priority order. Keep the first capture name.
+        paths[key] ||= {route.captures.first[1][0], route.payload}
+      end
+      new(StaticIndex(Tuple(String, T)).new(entries)) unless entries.empty?
+    end
+
+    def initialize(@table : StaticIndex(Tuple(String, T)))
+    end
+
+    @[AlwaysInline]
+    private def lookup(method : String, path : String, & : -> NoReturn) : Tuple(String, T, Int32)?
+      bytes = path.to_unsafe
+      slashes, percents = SIMD.tail_masks(path, 1)
+      # An escape could change the capture boundary or let a static
+      # route win after decoding. Let the shape matcher decide.
+      yield unless percents == 0 && bytes[0] == PathSegment::SLASH
+      # A zero mask gives 32, past the end of any eligible path.
+      length = slashes.trailing_zeros_count
+      start = length &+ 1
+      size = path.bytesize
+      size &-= 1 if bytes[size &- 1] == PathSegment::SLASH
+      return if start >= size
+      suffix = Bytes.new(bytes + start, size &- start, read_only: true)
+      if hit = @table.lookup(method, suffix)
+        {hit[0], hit[1], length}
+      end
+    end
+
+    @[NoInline]
+    def match(method : String, path : String, &) : CompiledMatch(T)?
+      hit = lookup(method, path) { return yield }
+      return unless hit
+      name, payload, length = hit
+      params = CompiledParams.new
+      params.record({name, 0}, CompiledParams.copy_value(path.to_unsafe + 1, length))
+      CompiledMatch(T).new(payload, params)
+    end
+
+    @[NoInline]
+    def match_payload(method : String, path : String, &) : T?
+      hit = lookup(method, path) { return yield }
+      hit[1] if hit
+    end
   end
 
   private def trie_match(method : String, path : String) : CompiledMatch(T)?

@@ -72,6 +72,42 @@ LUCKY_ROUTER_SIMD=scalar /tmp/router-performance > /tmp/router-scalar.jsonl
 python3 benchmarks/compare.py /tmp/router-scalar.jsonl /tmp/router-simd.jsonl
 ```
 
+### x86-64 leading captures
+
+For routes such as `/:account/edit` and `/:user/profile`, the method and
+the literal suffix determine both the payload and the capture name.
+After an exact static miss, one SSE2 load finds the slash after the capture
+and checks for escapes. The matcher probes the static table implementation
+with a borrowed view of the suffix, including its leading slash. A hit
+copies just the capture for `match` and no strings for `match_payload`.
+
+This extra table applies only when every route left after static indexing
+starts with a slash and a single capture followed by literals, with no
+glob or final empty literal. It retains one entry per eligible method and
+suffix, keeping the first route in trie order on a tie. Only paths of 4
+to 16 bytes without escapes take the shortcut. The shape tables stay in
+the snapshot for longer paths and escapes.
+
+Times in ns/op on a Ryzen AI 9 HX 375 running Linux and Crystal 1.22.0.
+The same release harness ran on one pinned CPU with automatic SIMD selection
+and five samples of 50,000 requests per case. Each cell is the median of
+seven interleaved runs for the pulled branch (`8468020`) and the suffix
+change, and five for main (`71e6f92`).
+
+| Compiled lookup | Main | Before suffix index | With suffix index |
+|---|---:|---:|---:|
+| Dynamic backtracking | 46.1 | 49.2 | 35.2 |
+| Dynamic miss | 11.1 | 12.9 | 3.1 |
+| Method backtracking | 51.6 | 50.0 | 37.5 |
+| Method miss | 11.6 | 13.3 | 6.2 |
+| Mixed traffic | 87.8 | 40.7 | 40.3 |
+| Shuffled | 99.6 | 45.1 | 45.5 |
+| Shuffled, read all values | 100.6 | 83.1 | 82.8 |
+| One capture | 36.3 | 28.9 | 29.2 |
+| Two captures | 57.9 | 58.3 | 56.7 |
+| REST exact static hit | 8.4 | 9.3 | 8.4 |
+| REST UUID, `match_payload` | 54.3 | 29.7 | 29.9 |
+
 ### x86-64 mixed traffic
 
 The original `compiled_mixed` case cycles through 14 paths and reads each

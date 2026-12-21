@@ -4,17 +4,20 @@ struct LuckyRouter::CompiledParams
   alias Pair = Tuple(String, String)
   include Enumerable(Pair)
 
-  @first : Pair?
-  @second : Pair?
+  # Up to two names are held inline; a route with more has a layout.
+  @first_name : String?
+  @first_value : String?
+  @second_name : String?
+  @second_value : String?
   @layout : Hash(String, Int32)?
-  # Larger matches have one cache per request, shared by copies of the
-  # result. Only unescaped, indexed captures can defer copying a value.
-  # Their byte offsets fit in a pair of bytes (SIMD::MAX_PATH is 255).
+  # Larger matches have one block per request, shared by copies of the
+  # result: the source path, then a cached value per slot, then a span per
+  # slot. Only unescaped, indexed captures can defer copying a value, and
+  # only they have a path and spans. Their byte offsets fit in a pair of
+  # bytes (SIMD::MAX_PATH is 255).
   private alias Span = Tuple(UInt8, UInt8)
 
-  @values = Pointer(Atomic(String?)).null
-  @path : String?
-  @spans = Pointer(Span).null
+  @block = Pointer(UInt8).null
 
   def initialize
   end
@@ -22,18 +25,26 @@ struct LuckyRouter::CompiledParams
   # The layout belongs to the compiled route. Only the values are request-local.
   protected def initialize(@layout : Hash(String, Int32)?)
     if layout = @layout
-      @values = Pointer(Atomic(String?)).malloc(layout.size)
+      @block = GC.malloc(sizeof(String?) + layout.size * sizeof(Atomic(String?))).as(UInt8*)
     end
   end
 
-  protected def initialize(layout : Hash(String, Int32), @path : String, bounds : Int16*, captures)
-    initialize(layout)
+  protected def initialize(layout : Hash(String, Int32), path : String, bounds : Int16*, captures)
+    @layout = layout
+    count = layout.size
+    @block = GC.malloc(sizeof(String?) + count * (sizeof(Atomic(String?)) + sizeof(Span))).as(UInt8*)
+    @block.as(Pointer(String?)).value = path
     # Save offsets, never the caller's stack buffer. The outermost capture
     # writes last for a repeated name, just as in record.
-    @spans = Pointer(Span).malloc(layout.size)
+    spans = (@block + sizeof(String?) + count * sizeof(Atomic(String?))).as(Pointer(Span))
     captures.each do |segment, slot|
-      @spans[slot[1]] = {(bounds[segment] &+ 1).to_u8!, bounds[segment &+ 1].to_u8!}
+      spans[slot[1]] = {(bounds[segment] &+ 1).to_u8!, bounds[segment &+ 1].to_u8!}
     end
+  end
+
+  @[AlwaysInline]
+  private def cache(slot : Int32) : Pointer(Atomic(String?))
+    (@block + sizeof(String?)).as(Pointer(Atomic(String?))) + slot
   end
 
   # For one to three bytes, first, middle and last cover the entire
@@ -55,14 +66,14 @@ struct LuckyRouter::CompiledParams
 
   @[AlwaysInline]
   private def value(slot : Int32) : String
-    cache = @values + slot
+    cache = cache(slot)
     if value = cache.value.get(:acquire)
       return value
     end
     # Two concurrent readers may copy the same immutable string. Publish
     # only fully initialized values to other readers of this result.
-    path = @path || raise "Missing source path for a deferred capture"
-    start, stop = @spans[slot]
+    path = @block.as(Pointer(String?)).value || raise "Missing source path for a deferred capture"
+    start, stop = (cache(size).as(Pointer(Span)) + slot).value
     value = CompiledParams.copy_value(path.to_unsafe + start, stop.to_i32! &- start.to_i32!)
     cache.value.set(value, :release)
     value
@@ -75,12 +86,8 @@ struct LuckyRouter::CompiledParams
       end
       return
     end
-    if (first = @first) && first[0] == name
-      return first[1]
-    end
-    if (second = @second) && second[0] == name
-      return second[1]
-    end
+    return @first_value if @first_name == name
+    return @second_value if @second_name == name
     nil
   end
 
@@ -107,7 +114,7 @@ struct LuckyRouter::CompiledParams
     if layout = @layout
       return layout.size
     end
-    @second ? 2 : (@first ? 1 : 0)
+    @second_name ? 2 : (@first_name ? 1 : 0)
   end
 
   def empty? : Bool
@@ -118,11 +125,11 @@ struct LuckyRouter::CompiledParams
     if layout = @layout
       layout.each { |name, slot| yield({name, value(slot)}) }
     else
-      if first = @first
-        yield first
+      if (name = @first_name) && (value = @first_value)
+        yield({name, value})
       end
-      if second = @second
-        yield second
+      if (name = @second_name) && (value = @second_value)
+        yield({name, value})
       end
     end
   end
@@ -159,11 +166,13 @@ struct LuckyRouter::CompiledParams
   protected def record(slot : Tuple(String, Int32), value : String) : Nil
     name, index = slot
     if @layout
-      @values[index] = Atomic(String?).new(value)
-    elsif (first = @first) && first[0] != name
-      @second = {name, value}
+      cache(index).value = Atomic(String?).new(value)
+    elsif (first = @first_name) && first != name
+      @second_name = name
+      @second_value = value
     else
-      @first = {name, value}
+      @first_name = name
+      @first_value = value
     end
   end
 end

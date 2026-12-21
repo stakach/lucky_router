@@ -6,16 +6,18 @@ module LuckyRouter::ByteHash
   K0 = 0x9E3779B97F4A7C15_u64
   K1 = 0xD6E8FEB86659FD93_u64
 
+  # `key` replaces the constant every word is combined with, for a table that
+  # wants a different arrangement of the same keys.
   @[AlwaysInline]
-  def self.hash(pointer : UInt8*, length : Int32) : UInt64
+  def self.hash(pointer : UInt8*, length : Int32, key : UInt64 = K0) : UInt64
     if length >= 8
       hash = K1 &* length.to_u64!
       index = 0
       while index &+ 8 < length
-        hash = mix(read_word(pointer + index) ^ K0, hash ^ K1)
+        hash = mix(read_word(pointer + index) ^ key, hash ^ K1)
         index &+= 8
       end
-      mix(read_word(pointer + (length &- 8)) ^ K0, hash ^ K1)
+      mix(read_word(pointer + (length &- 8)) ^ key, hash ^ K1)
     else
       word = if length >= 4
                read_half(pointer).to_u64! | (read_half(pointer + (length &- 4)).to_u64! << 32)
@@ -24,8 +26,14 @@ module LuckyRouter::ByteHash
              else
                0_u64
              end
-      mix(word ^ K0, K1 &* (length.to_u64! &+ 1))
+      mix(word ^ key, K1 &* (length.to_u64! &+ 1))
     end
+  end
+
+  # A hash of a length alone, for a table in which it identifies a key.
+  @[AlwaysInline]
+  def self.hash(length : Int32, key : UInt64) : UInt64
+    mix(length.to_u64! ^ key, K1)
   end
 
   @[AlwaysInline]
@@ -147,6 +155,165 @@ class LuckyRouter::StaticTable(V)
       nil
     end
   {% end %}
+end
+
+# The exact-path index of a snapshot: the static routes of every method in one
+# table, held inline by the matcher.
+#
+# A hit is decided by loads that depend on one another, not by the hashing,
+# so the table keeps that chain short: the matcher's own fields give the slot
+# array, a slot holds the tag, length, key and method, and the key's bytes are
+# the last load. The method is folded into the hash instead of selecting a
+# table first.
+#
+# Requests cannot insert, so the arrangement of the keys is chosen once: the
+# table is laid out with several salts and keeps the one that leaves the
+# fewest keys away from their first slot.
+struct LuckyRouter::StaticIndex(T)
+  private record Entry(T), tag : UInt32, length : Int32, key : String, method : String, payload : T
+
+  # Salts tried for a table of up to `SALT_BUDGET / SALTS` keys; a larger
+  # table tries fewer, down to one, so that building it stays linear.
+  SALTS       =     16
+  SALT_BUDGET = 65_536
+
+  # A slot with a zero tag is empty.
+  @entries : Pointer(Entry(T))
+  @mask = 0
+  # Bit n is set when a key of n bytes exists; bit 63 also covers longer keys.
+  @lengths = 0_u64
+  @max_length = -1
+  @unique_long_lengths = true
+  @salt = ByteHash::K0
+
+  def initialize
+    @entries = Pointer(Entry(T)).malloc(1)
+  end
+
+  def initialize(routes : Hash(String, Hash(String, T)))
+    count = routes.sum(&.[1].size)
+    # A long length can stand in for the hash when it picks out one path.
+    lengths = Hash(Int32, String).new
+    routes.each_value do |paths|
+      paths.each_key do |path|
+        next if path.bytesize < PathSegment::LONG
+        other = lengths.put_if_absent(path.bytesize & 63, path)
+        @unique_long_lengths = false unless other == path
+      end
+    end
+    @mask = Math.pw2ceil(Math.max(count * 2, 4)) - 1
+    @salt = best_salt(routes, count)
+    @entries = Pointer(Entry(T)).malloc(@mask + 1)
+    routes.each do |method, paths|
+      paths.each do |path, payload|
+        length = path.bytesize
+        hash = hash(method, path.to_unsafe, length)
+        index = hash.to_i32! & @mask
+        while @entries[index].tag != 0
+          index = (index &+ 1) & @mask
+        end
+        @entries[index] = Entry(T).new(tag(hash), length, path, method, payload)
+        @lengths |= 1_u64 << Math.min(length, 63)
+        @max_length = length if length > @max_length
+      end
+    end
+  end
+
+  private def best_salt(routes : Hash(String, Hash(String, T)), count : Int32) : UInt64
+    used = Bytes.new(@mask + 1)
+    best = @salt
+    fewest = Int32::MAX
+    (SALT_BUDGET // Math.max(count, 1)).clamp(1, SALTS).times do
+      displaced = displaced(routes, used)
+      best, fewest = @salt, displaced if displaced < fewest
+      break if fewest == 0
+      @salt = (@salt ^ (@salt >> 29)) &* ByteHash::K1 &+ ByteHash::K0
+    end
+    best
+  end
+
+  # How many slots the keys' probes pass over, in all, with the current salt.
+  private def displaced(routes : Hash(String, Hash(String, T)), used : Bytes) : Int32
+    used.fill(0_u8)
+    total = 0
+    routes.each do |method, paths|
+      paths.each_key do |path|
+        index = hash(method, path.to_unsafe, path.bytesize).to_i32! & @mask
+        while used[index] == 1
+          index = (index &+ 1) & @mask
+          total += 1
+        end
+        used[index] = 1_u8
+      end
+    end
+    total
+  end
+
+  @[AlwaysInline]
+  def lookup(method : String, path : String) : T?
+    length = path.bytesize
+    return if length > @max_length || (@lengths >> Math.min(length, 63)) & 1 == 0
+    return lookup_long(method, path) if length >= PathSegment::LONG
+    hash = ByteHash.hash(path.to_unsafe, length, key(method))
+    index = hash.to_i32! & @mask
+    while (entry = @entries + index).value.tag != 0
+      if entry.value.tag == tag(hash) && entry.value.length == length && same_method?(entry.value.method, method) &&
+         PathSegment.same_bytes?(entry.value.key.to_unsafe, path.to_unsafe, length)
+        return entry.value.payload
+      end
+      index = (index &+ 1) & @mask
+    end
+    nil
+  end
+
+  # Long keys compare through libc out of line, so that call does not cost
+  # the short path its registers.
+  @[NoInline]
+  protected def lookup_long(method : String, path : String) : T?
+    length = path.bytesize
+    hash = hash(method, path.to_unsafe, length)
+    index = hash.to_i32! & @mask
+    while (entry = @entries + index).value.tag != 0
+      if entry.value.tag == tag(hash) && entry.value.length == length && same_method?(entry.value.method, method) &&
+         PathSegment.same_long?(entry.value.key.to_unsafe, path.to_unsafe, length)
+        return entry.value.payload
+      end
+      index = (index &+ 1) & @mask
+    end
+    nil
+  end
+
+  # The probe still checks the length and compares every byte of a long key.
+  @[AlwaysInline]
+  private def hash(method : String, pointer : UInt8*, length : Int32) : UInt64
+    if length >= PathSegment::LONG && @unique_long_lengths
+      ByteHash.hash(length, key(method))
+    else
+      ByteHash.hash(pointer, length, key(method))
+    end
+  end
+
+  @[AlwaysInline]
+  private def tag(hash : UInt64) : UInt32
+    (hash >> 32).to_u32! | 1_u32
+  end
+
+  # The salt, changed by the method. A hit compares the whole name, so this
+  # only has to differ between the few methods an application uses. It is
+  # ready before the path's bytes are, so it adds nothing to a lookup's wait.
+  @[AlwaysInline]
+  private def key(method : String) : UInt64
+    size = method.bytesize
+    return @salt if size == 0
+    bytes = method.to_unsafe
+    seed = bytes[0].to_u64! | bytes[size.unsafe_shr(1)].to_u64!.unsafe_shl(8) | bytes[size &- 1].to_u64!.unsafe_shl(16) | size.to_u64!.unsafe_shl(24)
+    @salt ^ (seed &* ByteHash::K1)
+  end
+
+  @[AlwaysInline]
+  private def same_method?(name : String, method : String) : Bool
+    name.same?(method) || (name.bytesize == method.bytesize && PathSegment.same_bytes?(name.to_unsafe, method.to_unsafe, name.bytesize))
+  end
 end
 
 # A request-method lookup for compiled snapshots. Applications register few

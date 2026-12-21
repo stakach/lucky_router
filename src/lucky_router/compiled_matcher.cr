@@ -3,9 +3,8 @@
 # Payload objects themselves are retained, rather than deep-copied.
 class LuckyRouter::CompiledMatcher(T)
   @root : Node(T)
-  # One exact-path table per method: choosing the method first lets each probe
-  # hash only the path, with no tuple key or seeded hasher.
-  @static_routes : MethodMap(StaticTable(T))?
+  # Every exact static path of every method. Empty when the index is off.
+  @static = StaticIndex(T).new
   # Every route with a dynamic segment or a glob, grouped by shape, for paths
   # a SIMD kernel can index. Absent for the scalar tier and for a snapshot
   # with only static routes, whose literals compare without segment
@@ -30,10 +29,7 @@ class LuckyRouter::CompiledMatcher(T)
     if static_index
       routes = Hash(String, Hash(String, T)).new
       index_static(root, routes)
-      return if routes.empty?
-      tables = Hash(String, StaticTable(T)).new
-      routes.each { |method, paths| tables[method] = StaticTable(T).new(paths) }
-      @static_routes = MethodMap(StaticTable(T)).new(tables)
+      @static = StaticIndex(T).new(routes) unless routes.empty?
     end
   end
 
@@ -128,7 +124,7 @@ class LuckyRouter::CompiledMatcher(T)
 
   @[AlwaysInline]
   private def static_payload(method : String, path : String) : T?
-    @static_routes.try(&.[method]?).try(&.[path]?)
+    @static.lookup(method, path)
   end
 
   private class Node(T)

@@ -638,6 +638,60 @@ private def compiled_should_agree(router, paths, methods)
   end
 end
 
+describe LuckyRouter::StaticIndex do
+  it "finds every path of every method and rejects near misses" do
+    random = Random.new(2024)
+    methods = ["get", "post", "put", "patch", "delete", "GET", "", "g", "teg"]
+    [1, 2, 3, 5, 8, 17, 64, 500, 5000].each do |count|
+      routes = Hash(String, Hash(String, Int32)).new
+      count.times do |number|
+        # Lengths on both sides of every hashing and comparison boundary.
+        length = {0, 1, 3, 4, 7, 8, 9, 16, 31, 63, 64, 65, 130, 200}.sample(random)
+        path = String.build { |io| length.times { io << {'a', 'b', '/', 's'}.sample(random) } }
+        (routes[methods.sample(random)] ||= Hash(String, Int32).new)[path] = number
+      end
+      index = LuckyRouter::StaticIndex(Int32).new(routes)
+      routes.each do |method, paths|
+        paths.each do |path, number|
+          index.lookup(method.dup, path.dup).should eq(number)
+          methods.each { |other| index.lookup(other, path).should eq(routes[other]?.try(&.[path]?)) }
+          unless path.empty?
+            changed = path.sub(path.size - 1, path[-1] == 'a' ? 'b' : 'a')
+            index.lookup(method, changed).should eq(paths[changed]?)
+            index.lookup(method, path + "a").should eq(paths[path + "a"]?)
+          end
+        end
+      end
+    end
+  end
+
+  it "tells long paths apart whether or not their lengths are distinct" do
+    first = "/" + "a" * 70
+    {first + "x", first.sub(40, 'b'), first + first}.each do |second|
+      index = LuckyRouter::StaticIndex(Symbol).new({"get" => {first => :first, second => :second}, "post" => {first => :posted}})
+      index.lookup("get", first.dup).should eq(:first)
+      index.lookup("get", second.dup).should eq(:second)
+      index.lookup("post", first.dup).should eq(:posted)
+      index.lookup("post", second.dup).should be_nil
+      index.lookup("get", "/" + "b" * 70).should be_nil
+      index.lookup("put", first).should be_nil
+    end
+  end
+
+  it "compares whole method names, not only the bytes that are hashed" do
+    index = LuckyRouter::StaticIndex(Symbol).new({"abcde" => {"/a" => :first, "/b" => :only}, "axcye" => {"/a" => :second}})
+    index.lookup("abcde", "/a").should eq(:first)
+    index.lookup("axcye", "/a").should eq(:second)
+    index.lookup("axcye", "/b").should be_nil
+    index.lookup("azcze", "/a").should be_nil
+  end
+
+  it "finds nothing when empty" do
+    LuckyRouter::StaticIndex(Symbol).new.lookup("get", "").should be_nil
+    LuckyRouter::StaticIndex(Symbol).new.lookup("get", "/a").should be_nil
+  end
+end
+
 describe LuckyRouter::StaticTable do
   it "checks all long bytes with distinct, shared and aliased lengths" do
     first = "a" * 64

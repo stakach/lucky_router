@@ -68,7 +68,7 @@ copies each value on first access. Reading `size`, `keys` or `has_key?`
 doesn't copy values. Use `params.to_h` when an API requires a
 `Hash(String, String)` or you need a mutable copy.
 
-Snapshots index exact static paths in one flat byte table per request method,
+Snapshots index the exact static paths of every request method in one flat byte table,
 compress literal prefixes into single comparisons, probe wide static levels
 through the same kind of table, and exclude dynamic siblings that cannot handle
 the requested method. They preserve route

@@ -224,6 +224,32 @@ Method names are also compared inline rather than with `String#==`, which
 calls libc whenever the request's method is not the same object as the
 registered one.
 
+### Exact static hits
+
+An exact static hit used to wait on about eight loads, each needing the one
+before: the snapshot, its method map, that map's array and buffer, the
+method's table, its array and buffer, the entry, and the key's bytes. The
+hashing finished well before that chain did.
+
+The static index is now one table for every method, stored in the snapshot
+itself. A slot holds the tag, length, key, method and payload, so a hit
+waits on three loads: the snapshot, the slot and the key's bytes. The
+method changes the key the path is hashed with, which is ready before the
+path's bytes are and so adds nothing to the wait. A hit still compares the
+whole method name and every byte of the path.
+
+Keys in a small table can land next to each other by chance, and a lookup
+that has to step past a neighbour costs 1 to 2 ns more. Requests cannot
+insert, so the table is laid out with up to 16 salts when the snapshot is
+built and keeps the one that leaves the fewest keys away from their first
+slot. Tables of more than 4,096 keys try fewer.
+
+`match` also returns a smaller result. The parameters of a match were 80
+bytes, written on every hit including a static one that has none. Two
+inline names and values, the route's name index and one pointer take 48.
+The values and offsets of a larger match share one allocation instead of
+two.
+
 ### ARM64 results
 
 Apple M4 Pro, macOS, Crystal 1.22.1, NEON kernel, ns/op. "Before" is the
@@ -233,41 +259,44 @@ run. Differences under about 1 ns are within the noise between runs.
 
 | Compiled lookup | Before | This change |
 |---|---:|---:|
-| REST route, UUID id, `match_payload` | 59.9 | 22.0 |
-| REST route, UUID id, captures | 91.6 | 51.9 |
-| REST route, short id, `match_payload` | 55.4 | 22.9 |
-| REST route, short id, captures | 78.0 | 42.5 |
-| REST miss after the resource | 25.8 | 15.7 |
-| REST exact static hit | 10.7 | 9.6 |
-| One capture | 29.6 | 19.0 |
-| Two captures | 44.9 | 35.7 |
-| Optional segment | 31.1 | 18.8 |
-| Glob | 34.1 | 23.9 |
-| Encoded capture | 37.6 | 28.8 |
-| Encoded glob | 49.3 | 33.5 |
-| Early miss | 11.6 | 5.1 |
-| Late miss | 24.5 | 12.1 |
-| Dynamic backtracking | 36.9 | 31.0 |
-| Dynamic miss | 12.8 | 9.6 |
-| Method backtracking | 34.6 | 29.6 |
-| Method miss | 10.1 | 9.7 |
-| 20 captures, count only | 462.3 | 121.7 |
-| 100 static segments | 67.3 | 12.9 |
-| 24-byte compressed prefix | 7.5 | 7.0 |
-| 256-byte compressed prefix | 15.9 | 11.8 |
-| 256-byte indexed path | 36.6 | 10.6 |
-| Mixed traffic | 63.4 | 28.0 |
-| Shuffled | 69.8 | 31.9 |
-| Shuffled, read all values | 71.3 | 48.9 |
+| REST route, UUID id, `match_payload` | 60.1 | 20.3 |
+| REST route, UUID id, captures | 92.8 | 48.3 |
+| REST route, short id, `match_payload` | 56.4 | 21.2 |
+| REST route, short id, captures | 78.7 | 39.6 |
+| REST miss after the resource | 26.0 | 13.0 |
+| REST exact static hit | 11.0 | 7.8 |
+| REST exact static hit, `match_payload` | 9.5 | 7.1 |
+| Static, one segment | 5.1 | 4.0 |
+| Static, five segments | 5.5 | 4.1 |
+| Static, 16 segments | 8.7 | 8.0 |
+| `/healthz` | 7.9 | 5.3 |
+| One capture | 30.3 | 18.2 |
+| Two captures | 46.9 | 33.2 |
+| Optional segment | 30.9 | 18.3 |
+| Glob | 36.0 | 22.9 |
+| Encoded capture | 39.6 | 28.6 |
+| Encoded glob | 50.8 | 32.2 |
+| Early miss | 11.4 | 3.5 |
+| Late miss | 24.6 | 11.1 |
+| Dynamic backtracking | 35.9 | 31.4 |
+| Dynamic miss | 12.5 | 8.9 |
+| Method backtracking | 35.5 | 29.5 |
+| Method miss | 10.5 | 8.8 |
+| 20 captures, count only | 478.5 | 109.3 |
+| 100 static segments | 68.5 | 12.3 |
+| 24-byte compressed prefix | 7.4 | 6.9 |
+| 256-byte compressed prefix | 15.8 | 11.6 |
+| 256-byte indexed path | 36.8 | 10.6 |
+| Mixed traffic | 63.3 | 25.8 |
+| Shuffled | 69.5 | 30.5 |
+| Shuffled, read all values | 72.0 | 46.9 |
 
-No compiled case is slower beyond the noise. The 16-segment static path
-reads 9.2 ns against 8.5, and exact static hits are otherwise level or
-faster.
+Every compiled case in the harness is faster than before.
 
-The terminal-prefix table accounts for the single-capture, glob and early
-miss gains: without it those cases measure 26.4, 30.6 and 10.9 ns. Deferred
-capture copying accounts for the 20-capture case, and the length-selected
-slot for the long static paths.
+The terminal-prefix table accounts for most of the single-capture, glob and
+early miss gains, deferred capture copying for the 20-capture case, the
+length-selected slot for the long static paths, and the single static table
+for the exact static hits.
 
 Building a snapshot takes longer, and a large one retains more:
 
@@ -322,7 +351,7 @@ Alternatives measured and not kept:
 | Optional-route registration | One ordered scan per variant replaces intermediate index slices and repeated membership tests; routes without optionals have a direct path. |
 | Duplicate-key normalization | Canonical parts stream into one string builder, and methods are lowercased once per registration. |
 | Route enumeration | `Fragment#each_route` reuses one DFS path stack. `collect_routes` copies only emitted paths and `list_routes` formats directly from the stack. |
-| Generic hashing in snapshot lookups | The exact static index is one open-addressed byte table per method instead of a `Hash` keyed by `{method, path}`. Probes hash the borrowed path a word at a time with an unseeded hash, reject unregistered lengths before hashing, and compare 32-bit tags before bytes. Requests cannot insert keys, so probe lengths are fixed when the snapshot is built. |
+| Generic hashing in snapshot lookups | The exact static index is one open-addressed byte table for every method, held inline by the snapshot, instead of a `Hash` keyed by `{method, path}`. Probes hash the borrowed path a word at a time with the method folded into the hash's key, reject unregistered lengths before hashing, and compare 32-bit tags before bytes. Requests cannot insert keys, so probe lengths are fixed when the snapshot is built, and the snapshot keeps the salt that displaces the fewest keys. |
 | Segment-by-segment compressed prefixes | Snapshot prefixes without `/`, `%`, or a final empty literal are joined and matched with one byte comparison and a boundary check. Escaped input that might decode to the literal falls back to segment comparison. |
 | Hash probes at snapshot branch levels | Levels with up to eight static children compare literals in order; wider levels use a byte table. Request methods at terminals, dynamic sibling groups, and globs use a short scan, switching to a `Hash` beyond eight methods. |
 | Hidden benchmark regressions | Per-case timings, misses, deep paths, encoded paths, mixed traffic, registration, enumeration, allocation counts, and result checksums replace the batch-only CI comparison. |

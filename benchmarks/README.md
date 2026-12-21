@@ -261,37 +261,37 @@ run. Differences under about 1 ns are within the noise between runs.
 
 | Compiled lookup | Before | This change |
 |---|---:|---:|
-| REST route, UUID id, `match_payload` | 60.1 | 20.3 |
-| REST route, UUID id, captures | 92.8 | 48.3 |
-| REST route, short id, `match_payload` | 56.4 | 21.2 |
-| REST route, short id, captures | 78.7 | 39.6 |
-| REST miss after the resource | 26.0 | 13.0 |
-| REST exact static hit | 11.0 | 7.8 |
-| REST exact static hit, `match_payload` | 9.5 | 7.1 |
-| Static, one segment | 5.1 | 4.0 |
-| Static, five segments | 5.5 | 4.1 |
-| Static, 16 segments | 8.7 | 8.0 |
-| `/healthz` | 7.9 | 5.3 |
-| One capture | 30.3 | 18.2 |
-| Two captures | 46.9 | 33.2 |
-| Optional segment | 30.9 | 18.3 |
-| Glob | 36.0 | 22.9 |
-| Encoded capture | 39.6 | 28.6 |
-| Encoded glob | 50.8 | 32.2 |
-| Early miss | 11.4 | 3.5 |
-| Late miss | 24.6 | 11.1 |
-| Dynamic backtracking | 35.9 | 31.4 |
-| Dynamic miss | 12.5 | 8.9 |
-| Method backtracking | 35.5 | 29.5 |
-| Method miss | 10.5 | 8.8 |
-| 20 captures, count only | 478.5 | 109.3 |
-| 100 static segments | 68.5 | 12.3 |
-| 24-byte compressed prefix | 7.4 | 6.9 |
-| 256-byte compressed prefix | 15.8 | 11.6 |
-| 256-byte indexed path | 36.8 | 10.6 |
-| Mixed traffic | 63.3 | 25.8 |
-| Shuffled | 69.5 | 30.5 |
-| Shuffled, read all values | 72.0 | 46.9 |
+| REST route, UUID id, `match_payload` | 60.8 | 20.4 |
+| REST route, UUID id, captures | 93.9 | 48.0 |
+| REST route, short id, `match_payload` | 55.5 | 22.4 |
+| REST route, short id, captures | 79.1 | 38.1 |
+| REST miss after the resource | 26.0 | 13.3 |
+| REST exact static hit | 10.9 | 9.2 |
+| REST exact static hit, `match_payload` | 9.6 | 6.4 |
+| Static, one segment | 5.1 | 4.3 |
+| Static, five segments | 5.6 | 4.3 |
+| Static, 16 segments | 8.7 | 7.2 |
+| `/healthz` | 8.1 | 4.5 |
+| One capture | 30.5 | 18.2 |
+| Two captures | 46.3 | 34.6 |
+| Optional segment | 30.6 | 19.3 |
+| Glob | 35.6 | 23.6 |
+| Encoded capture | 38.7 | 29.1 |
+| Encoded glob | 51.3 | 33.2 |
+| Early miss | 11.6 | 3.5 |
+| Late miss | 25.3 | 11.3 |
+| Dynamic backtracking | 36.5 | 31.4 |
+| Dynamic miss | 12.4 | 9.1 |
+| Method backtracking | 34.5 | 29.9 |
+| Method miss | 9.9 | 9.3 |
+| 20 captures, count only | 480.9 | 109.1 |
+| 100 static segments | 67.5 | 12.6 |
+| 24-byte compressed prefix | 7.6 | 6.8 |
+| 256-byte compressed prefix | 15.9 | 11.5 |
+| 256-byte indexed path | 36.7 | 9.5 |
+| Mixed traffic | 64.4 | 26.4 |
+| Shuffled | 71.1 | 30.7 |
+| Shuffled, read all values | 72.0 | 47.9 |
 
 Every compiled case in the harness is faster than before.
 

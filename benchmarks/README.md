@@ -304,39 +304,57 @@ run. Differences under about 1 ns are within the noise between runs.
 
 | Compiled lookup | Before | This change |
 |---|---:|---:|
-| REST route, UUID id, `match_payload` | 60.5 | 20.3 |
-| REST route, UUID id, captures | 94.7 | 47.4 |
-| REST route, short id, `match_payload` | 56.5 | 21.8 |
-| REST route, short id, captures | 79.1 | 38.2 |
-| REST miss after the resource | 26.2 | 13.4 |
-| REST exact static hit | 10.9 | 8.5 |
-| REST exact static hit, `match_payload` | 9.8 | 7.0 |
-| Static, one segment | 5.1 | 4.0 |
-| Static, five segments | 5.5 | 4.3 |
-| Static, 16 segments | 8.8 | 7.5 |
-| `/healthz` | 8.3 | 4.5 |
-| One capture | 31.2 | 18.5 |
-| Two captures | 47.5 | 34.2 |
-| Optional segment | 31.1 | 19.3 |
-| Glob | 35.3 | 24.0 |
-| Encoded capture | 38.8 | 29.3 |
-| Encoded glob | 52.3 | 34.1 |
-| Early miss | 12.1 | 3.8 |
-| Late miss | 25.6 | 11.8 |
-| Dynamic backtracking | 37.4 | 22.1 |
-| Dynamic miss | 12.8 | 3.5 |
-| Method backtracking | 35.8 | 20.4 |
-| Method miss | 10.1 | 5.0 |
-| 20 captures, count only | 485.6 | 108.3 |
-| 100 static segments | 67.5 | 12.3 |
-| 24-byte compressed prefix | 7.6 | 6.9 |
-| 256-byte compressed prefix | 15.9 | 11.8 |
-| 256-byte indexed path | 36.8 | 9.4 |
-| Mixed traffic | 64.7 | 25.6 |
-| Shuffled | 71.5 | 30.8 |
-| Shuffled, read all values | 72.4 | 47.0 |
+| REST route, UUID id, `match_payload` | 60.1 | 20.2 |
+| REST route, UUID id, captures | 94.6 | 50.5 |
+| REST route, short id, `match_payload` | 55.4 | 22.0 |
+| REST route, short id, captures | 81.1 | 38.1 |
+| REST miss after the resource | 25.9 | 13.4 |
+| REST exact static hit | 10.8 | 8.2 |
+| REST exact static hit, `match_payload` | 9.9 | 8.0 |
+| Static, one segment | 5.1 | 4.4 |
+| Static, five segments | 5.6 | 4.5 |
+| Static, 16 segments | 9.2 | 7.2 |
+| `/healthz` | 8.1 | 4.6 |
+| One capture | 30.7 | 18.1 |
+| Two captures | 47.5 | 32.8 |
+| Optional segment | 32.2 | 19.0 |
+| Glob | 35.8 | 22.8 |
+| Encoded capture | 38.1 | 28.1 |
+| Encoded glob | 52.3 | 33.0 |
+| Early miss | 12.3 | 4.0 |
+| Late miss | 25.3 | 11.5 |
+| Dynamic backtracking | 36.7 | 22.6 |
+| Dynamic miss | 13.0 | 3.5 |
+| Method backtracking | 36.2 | 21.1 |
+| Method miss | 10.5 | 4.8 |
+| Leading capture, 20-byte value | 43.9 | 37.9 |
+| Leading capture, 20-byte value, miss | 16.8 | 9.7 |
+| Leading capture, escaped value | 41.0 | 45.1 |
+| Leading captures with a two-capture sibling | 451.9 | 30.7 |
+| Leading captures with a two-capture sibling, miss | 361.9 | 9.1 |
+| Leading captures with a glob sibling | 37.0 | 30.8 |
+| Leading captures with a glob sibling, miss | 12.7 | 9.1 |
+| Method siblings with a two-capture route | 36.8 | 30.3 |
+| Method siblings with a two-capture route, miss | 10.4 | 9.2 |
+| `/:locale/about` | 27.1 | 21.1 |
+| `/:locale/users/:id` | 44.6 | 33.3 |
+| `/:locale/posts/:id/comments/:comment_id` | 87.6 | 30.9 |
+| `/:locale/files/*:rest` | 47.2 | 41.8 |
+| `/:locale/…` miss | 16.8 | 9.4 |
+| 20 captures, count only | 472.1 | 109.7 |
+| 100 static segments | 68.3 | 12.3 |
+| 24-byte compressed prefix | 7.7 | 7.2 |
+| 256-byte compressed prefix | 16.2 | 12.1 |
+| 256-byte indexed path | 37.1 | 9.4 |
+| Mixed traffic | 63.7 | 25.5 |
+| Shuffled | 69.6 | 30.1 |
+| Shuffled, read all values | 72.1 | 46.7 |
 
-Every compiled case in the harness is faster than before.
+Every compiled case in the harness but one is faster than before. An escaped
+value in a leading capture reads 4 ns slower here and level in a standalone
+build of the same case (41.7 ns against 41.5). The rows from "Leading capture,
+20-byte value" to the `/:locale` miss are lookups that the suffix table does
+not answer.
 
 The terminal-prefix table accounts for most of the single-capture, glob and
 early miss gains, the suffix table for the backtracking and miss cases

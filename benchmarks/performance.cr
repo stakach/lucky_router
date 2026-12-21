@@ -128,6 +128,10 @@ if siblings.responds_to?(:compile)
   compiled_siblings = siblings.compile
   RouterPerformance.measure("compiled_dynamic_backtracking") { RouterPerformance.consume(compiled_siblings.match("get", "/value/end99")) }
   RouterPerformance.measure("compiled_dynamic_miss") { RouterPerformance.consume(compiled_siblings.match("get", "/value/missing")) }
+  # Values too long or escaped for the snapshot's suffix table.
+  RouterPerformance.measure("compiled_leading_long_hit") { RouterPerformance.consume(compiled_siblings.match("get", "/a-longer-value-here/end99")) }
+  RouterPerformance.measure("compiled_leading_long_miss") { RouterPerformance.consume(compiled_siblings.match("get", "/a-longer-value-here/missing")) }
+  RouterPerformance.measure("compiled_leading_escaped_hit") { RouterPerformance.consume(compiled_siblings.match("get", "/v%61lue/end99")) }
 end
 
 methods = LuckyRouter::Matcher(Int32).new
@@ -138,6 +142,41 @@ if methods.responds_to?(:compile)
   compiled_methods = methods.compile
   RouterPerformance.measure("compiled_method_backtracking") { RouterPerformance.consume(compiled_methods.match("method99", "/value/end99")) }
   RouterPerformance.measure("compiled_method_miss") { RouterPerformance.consume(compiled_methods.match("absent", "/value/end99")) }
+end
+
+# Leading captures in tables that have no suffix table: siblings with a
+# second capture or a glob among them, and a locale-prefixed application.
+if siblings.responds_to?(:compile)
+  {"captures" => "/:first/:second/tail", "glob" => "/:first/files/*:rest"}.each do |label, extra|
+    table = LuckyRouter::Matcher(Int32).new
+    100.times { |i| table.add("get", "/:capture#{i}/end#{i}", i + 1) }
+    table.add("get", extra, 500)
+    mixed_siblings = table.compile
+    RouterPerformance.measure("compiled_leading_#{label}_hit") { RouterPerformance.consume(mixed_siblings.match("get", "/value/end99")) }
+    RouterPerformance.measure("compiled_leading_#{label}_miss") { RouterPerformance.consume(mixed_siblings.match("get", "/value/missing")) }
+  end
+
+  table = LuckyRouter::Matcher(Int32).new
+  100.times { |i| table.add("method#{i}", "/:capture#{i}/end#{i}", i + 1) }
+  table.add("method0", "/:first/:second/tail", 500)
+  mixed_methods = table.compile
+  RouterPerformance.measure("compiled_leading_method_hit") { RouterPerformance.consume(mixed_methods.match("method99", "/value/end99")) }
+  RouterPerformance.measure("compiled_leading_method_miss") { RouterPerformance.consume(mixed_methods.match("absent", "/value/end99")) }
+
+  localized = LuckyRouter::Matcher(Int32).new
+  routes = 0
+  {"about", "contact", "pricing", "users", "users/new", "users/:id", "users/:id/edit", "posts", "posts/:id",
+   "posts/:id/comments", "posts/:id/comments/:comment_id", "settings", "settings/profile", "files/*:rest"}.each do |tail|
+    {"get", "post"}.each do |method|
+      routes += 1
+      localized.add(method, "/:locale/#{tail}", routes)
+    end
+  end
+  compiled_localized = localized.compile
+  {"literal" => "/en/about", "capture" => "/en/users/42", "deep" => "/en/posts/42/comments/7",
+   "glob" => "/en/files/a/b/c.txt", "miss" => "/en/missing"}.each do |label, path|
+    RouterPerformance.measure("compiled_locale_#{label}") { RouterPerformance.consume(compiled_localized.match("get", path)) }
+  end
 end
 
 # A REST-shaped table: 25 resources behind a shared prefix, eight routes each.

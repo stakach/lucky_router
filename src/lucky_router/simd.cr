@@ -247,8 +247,9 @@ module LuckyRouter::SIMD
       {slash, percent}
     end
 
-    # The clobbers name the xmm halves: in a function built without AVX,
-    # LLVM does not know the ymm names and drops those clobbers silently.
+    # VZEROUPPER clears the upper lanes of registers 0–15, including any
+    # wide values the caller keeps live across this block. Use xmm names
+    # because LLVM silently drops ymm clobbers in builds without AVX.
     @[AlwaysInline]
     protected def self.masks32(pointer : UInt8*) : {UInt32, UInt32}
       slash = uninitialized UInt32
@@ -266,7 +267,8 @@ module LuckyRouter::SIMD
          vzeroupper"
               : "=&r"(slash), "=&r"(percent)
               : "r"(pointer), "r"(SLASHES), "r"(PERCENTS)
-              : "xmm0", "xmm1", "xmm2", "memory"
+              : "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+                "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory"
       )
       {slash, percent}
     end
@@ -274,6 +276,7 @@ module LuckyRouter::SIMD
     # As `masks32`, for the first `remaining` bytes of a block that may run
     # past the end of the path. BZHI saturates, so any count of 32 or more
     # selects the whole block; masked-out bytes are neither read nor matched.
+    # BZHI changes EFLAGS. LLVM's x86 clobber name for it is "flags".
     # The space in `{ %k1}` keeps the mask from reading as a macro tag.
     @[AlwaysInline]
     protected def self.masked32(pointer : UInt8*, remaining : Int32) : {UInt32, UInt32}
@@ -291,7 +294,7 @@ module LuckyRouter::SIMD
          kmovd %k3, $1"
               : "=&r"(slash), "=&r"(percent)
               : "r"(pointer), "r"(remaining), "r"(UInt32::MAX), "r"(SLASHES), "r"(PERCENTS)
-              : "eax", "k1", "k2", "k3", "ymm16", "ymm17", "cc", "memory"
+              : "eax", "k1", "k2", "k3", "ymm16", "ymm17", "flags", "memory"
       )
       {slash, percent}
     end

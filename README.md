@@ -60,21 +60,21 @@ compiled.match_payload("get", "/users") # :index
 ```
 
 Compiled lookups return a `CompiledMatch` with read-only `CompiledParams`.
-Parameters support hash-style lookup, `fetch`, and iteration. For an
-unescaped indexed path with more than two distinct parameters and no glob,
-the result keeps the path (at most 255 bytes) and copies each value on
-first access. This also applies to two captures with distinct names,
-including a capture followed by a glob. Reading `size`, `keys` or
-`has_key?` doesn't copy values. Use `params.to_h` when an API requires a
-`Hash(String, String)` or you need a mutable copy.
+Parameters support hash-style lookup, `fetch`, and iteration. Some matches
+copy a value only when it is first read, and keep the request path (at most
+255 bytes) until then. These are matches on an unescaped indexed path with
+two distinct parameters, one of which may be a glob, or with more than two
+and no glob. Reading `size`, `keys` or `has_key?` never copies values. Use
+`params.to_h` when an API requires a `Hash(String, String)` or you need a
+mutable copy.
 
-Snapshots index the exact static paths of every request method in one flat byte table,
-compress literal prefixes into single comparisons, probe wide static levels
-through the same kind of table, and exclude dynamic siblings that cannot handle
-the requested method. They preserve route
-precedence, capture names, optional arguments, globs, URI decoding, and trailing
-slash behavior. Compilation takes extra time and memory; the original matcher
-keeps its live route tree and has no static-index lookup overhead.
+Snapshots index the exact static paths of every request method in one flat
+byte table, compress literal prefixes into single comparisons, probe wide
+static levels through the same kind of table, and exclude dynamic siblings
+that cannot handle the requested method. They preserve route precedence,
+capture names, optional arguments, globs, URI decoding, and trailing slash
+behavior. Compilation takes extra time and memory; the original matcher keeps
+its live route tree and has no static-index lookup overhead.
 
 A snapshot retains the routes and payload references present when it was built.
 Call `router.compile` again after adding routes or mutating the public fragment

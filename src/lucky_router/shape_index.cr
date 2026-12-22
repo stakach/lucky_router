@@ -1,3 +1,4 @@
+# :nodoc:
 # Matches a request path against every dynamic route at once, for a path whose
 # slashes a SIMD kernel has indexed.
 #

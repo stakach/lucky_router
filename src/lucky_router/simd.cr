@@ -19,17 +19,22 @@ module LuckyRouter::SIMD
     NEON
   end
 
+  # :nodoc:
   # The index covers this many path bytes plus one sentinel bit at the end.
   MAX_PATH = 255
 
+  # :nodoc:
   alias Index = StaticArray(UInt64, 4)
 
+  # :nodoc:
   # The shortest path a kernel indexes: its final block is the 16 bytes that
   # end at the path's last byte, and for a path this long that load starts no
   # earlier than the String's 12-byte header.
   MIN_INDEXED = 4
 
-  SLASHES  = 0x2f2f2f2f_u32
+  # :nodoc:
+  SLASHES = 0x2f2f2f2f_u32
+  # :nodoc:
   PERCENTS = 0x25252525_u32
 
   # The widest tier this CPU and OS can run.
@@ -53,6 +58,7 @@ module LuckyRouter::SIMD
     {% end %}
   end
 
+  # :nodoc:
   # A tier the CPU cannot run falls back to the widest one it can.
   def self.kernel(tier : Tier = self.tier) : Kernel
     tier = detected unless available?(tier)
@@ -70,6 +76,7 @@ module LuckyRouter::SIMD
     {% end %}
   end
 
+  # :nodoc:
   abstract struct Kernel
     abstract def tier : Tier
 
@@ -80,6 +87,7 @@ module LuckyRouter::SIMD
     abstract def index(path : String, slashes : UInt64*) : Bool
   end
 
+  # :nodoc:
   struct Scalar < Kernel
     def tier : Tier
       Tier::Scalar
@@ -92,6 +100,7 @@ module LuckyRouter::SIMD
   end
 
   {% if flag?(:x86_64) && !flag?(:interpreted) %}
+    # :nodoc:
     # Up to 32 bytes in one or two SSE2 loads. For 17–31 bytes the
     # blocks overlap, and both copies of each mark land on the same bit.
     @[AlwaysInline]
@@ -105,6 +114,7 @@ module LuckyRouter::SIMD
       {low | high.unsafe_shl(shift), percent_low | percent_high.unsafe_shl(shift)}
     end
 
+    # :nodoc:
     # Scan a terminal capture in a single SSE2 load. As in finish16, the
     # block ends at the last path byte and starts at or after the String
     # header. Ignore all marks before the capture.
@@ -117,6 +127,7 @@ module LuckyRouter::SIMD
       {slash.unsafe_shr(shift), percent.unsafe_shr(shift)}
     end
 
+    # :nodoc:
     # SSE2 is part of the x86-64 baseline.
     struct SSE2 < Kernel
       def tier : Tier
@@ -125,7 +136,7 @@ module LuckyRouter::SIMD
 
       def index(path : String, slashes : UInt64*) : Bool
         size = path.bytesize
-        return false if size > MAX_PATH || size < SIMD::MIN_TAIL
+        return false if size > MAX_PATH || size < MIN_INDEXED
         bytes = path.to_unsafe
         percents = 0_u32
         done = 0
@@ -143,6 +154,7 @@ module LuckyRouter::SIMD
       end
     end
 
+    # :nodoc:
     struct AVX2 < Kernel
       def tier : Tier
         Tier::AVX2
@@ -150,7 +162,7 @@ module LuckyRouter::SIMD
 
       def index(path : String, slashes : UInt64*) : Bool
         size = path.bytesize
-        return false if size > MAX_PATH || size < SIMD::MIN_TAIL
+        return false if size > MAX_PATH || size < MIN_INDEXED
         bytes = path.to_unsafe
         percents = 0_u32
         done = 0
@@ -173,6 +185,7 @@ module LuckyRouter::SIMD
       end
     end
 
+    # :nodoc:
     # Uses the 256-bit forms of AVX-512BW/VL. Masked loads read exactly the
     # path's bytes, and staying off the 512-bit registers avoids the frequency
     # drop that even light use of them causes on older Intel server CPUs.
@@ -209,14 +222,11 @@ module LuckyRouter::SIMD
       end
     end
 
-    # The final partial block is read as the 16 bytes that end at the path's
-    # last byte. For a path shorter than 16 bytes that load starts inside the
-    # String's 12-byte header, which is why shorter paths stay scalar.
-    MIN_TAIL = 4
-
     # Completes the index's last word, which starts at byte `done` and whose
-    # first `bit` bytes are already in `word`, in 16-byte blocks. The word is
-    # built in a register and stored once, with the sentinel.
+    # first `bit` bytes are already in `word`, in 16-byte blocks. The final
+    # partial block is read as the 16 bytes that end at the path's last byte
+    # (see `MIN_INDEXED`). The word is built in a register and stored once,
+    # with the sentinel.
     @[AlwaysInline]
     protected def self.finish16(bytes : UInt8*, size : Int32, done : Int32, bit : Int32, word : UInt64, slashes : UInt64*, percents : UInt32) : Bool
       remaining = size &- done
@@ -348,6 +358,7 @@ module LuckyRouter::SIMD
       (high.to_u64 << 32) | low.to_u64
     end
   {% elsif flag?(:aarch64) && !flag?(:interpreted) %}
+    # :nodoc:
     # NEON has no instruction that packs a comparison into one bit per byte.
     # Each kernel block keeps one distinct bit of every matching byte and
     # folds neighbours together with pairwise adds until a block's bits fill
@@ -355,8 +366,8 @@ module LuckyRouter::SIMD
     #
     # Blocks overlap rather than read past the path: the last block of each
     # size class ends at the path's last byte, and the bits it shares with an
-    # earlier block agree. A path shorter than one 16-byte block stays scalar;
-    # the compiled walk does not index such a path anyway.
+    # earlier block agree. For a path under 16 bytes that block starts inside
+    # the String's header, whose bits are shifted out.
     struct NEON < Kernel
       def tier : Tier
         Tier::NEON
@@ -403,6 +414,7 @@ module LuckyRouter::SIMD
       end
     end
 
+    # :nodoc:
     # Scans the last bytes of a path, from `start`, in a single load. As in
     # the kernel, the block ends at the last path byte and starts at or after
     # the String header. Returns a bit per slash and a value that is non-zero
@@ -416,6 +428,7 @@ module LuckyRouter::SIMD
       {slash.unsafe_shr(shift).to_u32!, percent.unsafe_shr(shift.unsafe_shl(2)) == 0 ? 0_u32 : 1_u32}
     end
 
+    # :nodoc:
     # A bit per slash in a path of 4 to 32 bytes, and the offset of its last
     # percent sign, or -1 without one. Up to 16 bytes take one load, as in
     # `tail_masks`. Longer paths take two, one at each end, and both copies
@@ -445,6 +458,7 @@ module LuckyRouter::SIMD
       (63 &- marks.leading_zeros_count).unsafe_shr(2)
     end
 
+    # :nodoc:
     # 0x01 to 0x80 in each eight bytes: the bit a matching byte keeps.
     BITS = 0x8040201008040201_u64
 

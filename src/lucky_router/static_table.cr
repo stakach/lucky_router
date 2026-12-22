@@ -1,3 +1,4 @@
+# :nodoc:
 # An unseeded multiply-fold hash over every byte, for tables whose keys are
 # fixed when a snapshot is built. Short keys use overlapping reads; longer keys
 # fold eight bytes at a time and finish with the final, possibly overlapping,
@@ -64,6 +65,7 @@ module LuckyRouter::ByteHash
   end
 end
 
+# :nodoc:
 # A read-only byte-string table for compiled snapshots. Lookups take a borrowed
 # pointer and length, so a path or a path segment is probed without building a
 # String or tuple key, or running the seeded general-purpose hasher.
@@ -164,6 +166,7 @@ class LuckyRouter::StaticTable(V)
   {% end %}
 end
 
+# :nodoc:
 # The exact-path index of a snapshot: the static routes of every method in one
 # table, held inline by the matcher.
 #
@@ -406,6 +409,7 @@ struct LuckyRouter::StaticIndex(T)
   end
 end
 
+# :nodoc:
 # A request-method lookup for compiled snapshots. Applications register few
 # methods, so a short scan beats hashing the method string; String#== checks
 # identity first, which servers that reuse method strings will hit.

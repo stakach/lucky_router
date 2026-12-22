@@ -32,16 +32,16 @@ and the register state the OS saves: SSE2, AVX2, or AVX-512BW/VL in its
 scans a whole path once, writes one bit per slash into a 256-bit index and
 reports whether the path has a percent sign.
 
-A lookup can use the index for paths of 4 to 255 bytes, after the exact
-static index has missed, and only in a snapshot that has a dynamic segment or
-a glob. Exact static hits therefore do the same work as before. Shorter and
-longer paths take the scalar walk, as do other architectures.
+A lookup can use the index for paths of 4 to 255 bytes, after the exact static
+index has missed, and only in a snapshot that has a dynamic segment or a glob.
+Exact static hits never reach it. Shorter and longer paths take the scalar
+walk, as do other architectures.
 
-On x86-64 a path up to 16 bytes fits in one SSE2 load. For 17 to 32 bytes,
-two loads cover the path, one at each end. All three tiers use the combined
-slash mask directly for these paths. The same shortcut
-with NEON was slower than the NEON kernel's own short-path case on an Apple
-M4 Pro (one capture 32.5 ns against 26.6), so ARM64 does not use it.
+On x86-64 a path up to 16 bytes fits in one SSE2 load. For 17 to 32 bytes, two
+loads cover the path, one at each end. All three tiers use the combined slash
+mask directly for these paths. The same shortcut with NEON was slower than the
+NEON kernel's own short-path case on an Apple M4 Pro (one capture 32.5 ns
+against 26.6), so ARM64 does not use it.
 
 Some lookups can skip segmentation altogether, on x86-64 and ARM64. A 128-slot table
 groups routes by the first two bytes after the leading slash and the first
@@ -75,35 +75,32 @@ python3 benchmarks/compare.py /tmp/router-scalar.jsonl /tmp/router-simd.jsonl
 
 ### x86-64 static keys and leading captures
 
-Median ns/op on a Ryzen AI 9 HX 375 running Linux and Crystal 1.22.0.
-The same release harness ran six times per revision on a pinned CPU,
-rotating the order and then reversing it. Each run used five samples of
-50,000 requests per lookup with automatic SIMD selection. All 114 result
-checksums matched. Differences under 1 ns are small enough to vary by run.
+Median ns/op on a Ryzen AI 9 HX 375 running Linux and Crystal 1.22.0. The same
+release harness ran six times per revision on a pinned CPU, rotating the order
+and then reversing it. `main` is `71e6f92`, and this change was measured at
+`fb7fd6e`. Each run used five samples of 50,000 requests per lookup with
+automatic SIMD selection. All 114 result checksums matched. Differences under
+1 ns are small enough to vary by run.
 
-| Compiled lookup | Main (`71e6f92`) | Before (`353f580`) | After |
-|---|---:|---:|---:|
-| Mixed traffic | 74.7 | 33.8 | 32.7 |
-| Shuffled | 86.5 | 37.8 | 36.6 |
-| Shuffled, read all values | 88.2 | 67.1 | 61.8 |
-| Static, one segment | 5.3 | 5.4 | 5.1 |
-| Static, 16 segments | 11.4 | 10.3 | 6.8 |
-| REST static hit | 8.4 | 9.1 | 7.2 |
-| REST deep static hit | 10.2 | 10.9 | 7.8 |
-| REST miss | 22.4 | 22.9 | 19.6 |
-| Two captures | 54.0 | 52.3 | 42.9 |
-| Dynamic backtracking | 39.6 | 21.3 | 19.9 |
-| Leading capture, 20-byte value | 49.4 | 45.1 | 27.0 |
-| Leading capture, escaped value | 46.9 | 48.3 | 26.2 |
-| Leading capture with a glob sibling | 41.2 | 36.2 | 20.2 |
-| Method siblings with a two-capture route, miss | 11.5 | 13.3 | 5.8 |
-| `/:locale/about` | 29.0 | 26.5 | 12.4 |
-| `/:locale/users/:id` | 48.8 | 43.9 | 38.6 |
-| `/:locale/files/*:rest` | 57.0 | 57.0 | 39.5 |
-
-Deferring two captures reduced allocation for the locale glob from 48 to
-32 bytes per lookup. Reading all values in the shuffled mix increased
-allocation from 62.9 to 65.2 bytes per lookup.
+| Compiled lookup | `main` | This change |
+|---|---:|---:|
+| Mixed traffic | 74.7 | 32.7 |
+| Shuffled | 86.5 | 36.6 |
+| Shuffled, read all values | 88.2 | 61.8 |
+| Static, one segment | 5.3 | 5.1 |
+| Static, 16 segments | 11.4 | 6.8 |
+| REST static hit | 8.4 | 7.2 |
+| REST deep static hit | 10.2 | 7.8 |
+| REST miss | 22.4 | 19.6 |
+| Two captures | 54.0 | 42.9 |
+| Dynamic backtracking | 39.6 | 19.9 |
+| Leading capture, 20-byte value | 49.4 | 27.0 |
+| Leading capture, escaped value | 46.9 | 26.2 |
+| Leading capture with a glob sibling | 41.2 | 20.2 |
+| Method siblings with a two-capture route, miss | 11.5 | 5.8 |
+| `/:locale/about` | 29.0 | 12.4 |
+| `/:locale/users/:id` | 48.8 | 38.6 |
+| `/:locale/files/*:rest` | 57.0 | 39.5 |
 
 ### Leading captures
 
@@ -128,26 +125,6 @@ bytes, in one or two 16-byte loads. It can decode escapes confined to the
 capture when no static route could win after decoding and the scanner
 cannot skip the delimiter.
 
-Times in ns/op on a Ryzen AI 9 HX 375 running Linux and Crystal 1.22.0.
-The same release harness ran on one pinned CPU with automatic SIMD selection
-and five samples of 50,000 requests per case. Each cell is the median of
-seven interleaved runs for the pulled branch (`8468020`) and the suffix
-change, and five for main (`71e6f92`).
-
-| Compiled lookup | Main | Before suffix index | With suffix index |
-|---|---:|---:|---:|
-| Dynamic backtracking | 46.1 | 49.2 | 35.2 |
-| Dynamic miss | 11.1 | 12.9 | 3.1 |
-| Method backtracking | 51.6 | 50.0 | 37.5 |
-| Method miss | 11.6 | 13.3 | 6.2 |
-| Mixed traffic | 87.8 | 40.7 | 40.3 |
-| Shuffled | 99.6 | 45.1 | 45.5 |
-| Shuffled, read all values | 100.6 | 83.1 | 82.8 |
-| One capture | 36.3 | 28.9 | 29.2 |
-| Two captures | 57.9 | 58.3 | 56.7 |
-| REST exact static hit | 8.4 | 9.3 | 8.4 |
-| REST UUID, `match_payload` | 54.3 | 29.7 | 29.9 |
-
 ARM64 uses the same table and rules through NEON loads, with the probe
 kept out of line. Inlined into the lookup that every request shares, as on
 x86-64, it cost exact static hits on an Apple M4 Pro up to 1 ns (a 32-byte
@@ -155,7 +132,7 @@ static path went from 5.0 to 6.0 ns). Out of line, static hits are
 unchanged and the leading-capture cases pay under 1 ns for the call. The
 [ARM64 results](#arm64-results) include these cases.
 
-### x86-64 mixed traffic
+### Deferred captures and sampled keys
 
 The original `compiled_mixed` case cycles through 14 paths and reads each
 match's payload and parameter count. The 20-capture route alone accounted
@@ -188,99 +165,10 @@ compares the full key. If two lengths share a bit, the table uses the full
 byte hash. Glob capture also skips a second scan unless a percent sign
 within two bytes of the final slash could have hidden that delimiter.
 
-On a Ryzen AI 9 HX 375 running Linux with Crystal 1.22.0, each timing
-is the median in ns/op of five interleaved release runs pinned to one CPU
-with automatic SIMD selection, five samples and 50,000 requests per sample.
-All three builds used the same harness. “Initial” is `52bc836`, “Short paths”
-includes the SSE2 and prefix shortcuts measured below, and “Current”
-includes the capture, glob and static table changes.
-
-| Compiled lookup | Initial | Short paths | Current | Bytes/op, short paths → current |
-|---|---:|---:|---:|---:|
-| Mixed traffic | 67.3 | 60.8 | 33.5 | 61.7 → 27.4 |
-| Shuffled | 72.9 | 67.1 | 39.2 | 61.8 → 27.4 |
-| Shuffled, read all values | 74.1 | 67.4 | 67.7 | 61.7 → 62.9 |
-| 20 captures, count only | 469.9 | 479.1 | 187.3 | 704.0 → 224.0 |
-| 100 static segments | 57.5 | 57.0 | 10.5 | 0.0 → 0.0 |
-| Encoded glob | 54.0 | 45.2 | 33.7 | 32.0 → 32.0 |
-| Two captures | 52.1 | 54.4 | 51.9 | 32.0 → 32.0 |
-| Late miss | 18.5 | 20.9 | 21.2 | 0.0 → 0.0 |
-| REST UUID with captures | 71.5 | 72.4 | 73.7 | 64.0 → 64.0 |
-
-The standard mix took 45% less time and allocated 56% fewer bytes than
-the previous version with the short-path optimizations. When every value
-was read, the timing was within 1 ns and the offsets added 1.2 bytes per
-request on average. Workloads dominated by one or two captures should
-expect smaller changes.
-
-### Earlier x86-64 shape lookup
-
-The following runs used the same release harness on a Ryzen AI 9 HX 375
-running Linux with Crystal 1.22.0 and automatic tier selection. Each cell
-is the median in ns/op of five interleaved runs pinned to one CPU, with
-five samples of 50,000 requests per run. The first two columns of timings
-use the pre-SIMD revision (`71e6f92`) and the initial shape tables
-(`52bc836`). The last includes the short-path and terminal-prefix changes.
-
-| Compiled lookup | Pre-SIMD | Shape tables | Optimized |
-|---|---:|---:|---:|
-| REST route, UUID id, `match_payload` | 57.1 | 31.5 | 32.1 |
-| REST route, UUID id, captures | 106.0 | 75.9 | 77.2 |
-| REST route, short id, `match_payload` | 51.7 | 32.4 | 33.6 |
-| REST route, short id, captures | 81.2 | 59.8 | 58.6 |
-| REST miss after the resource | 22.4 | 24.4 | 24.7 |
-| REST exact static hit | 9.0 | 8.3 | 9.0 |
-| One capture | 35.9 | 39.0 | 28.0 |
-| Two captures | 54.4 | 53.9 | 56.7 |
-| Optional segment | 36.4 | 39.3 | 27.3 |
-| Glob | 42.5 | 52.4 | 40.3 |
-| Encoded capture | 46.9 | 54.2 | 39.3 |
-| Encoded glob | 54.8 | 59.0 | 50.1 |
-| Early miss | 11.0 | 17.6 | 6.9 |
-| Late miss | 26.4 | 20.4 | 21.2 |
-| Dynamic backtracking | 40.5 | 46.7 | 46.1 |
-| Dynamic miss | 11.0 | 15.8 | 13.6 |
-| Method backtracking | 47.2 | 49.0 | 48.0 |
-| Method miss | 11.4 | 15.0 | 13.9 |
-| 20 captures | 615.9 | 525.1 | 524.8 |
-| Mixed traffic | 77.4 | 68.3 | 68.1 |
-
-### Earlier x86-64 kernel comparison
-
-In the first design the index only replaced the byte loop that finds the
-next slash during the trie walk.
-
-Local results in ns/op on a Ryzen AI 9 HX 375 running Linux with Crystal
-1.22.0. "Before" is the previous release. Each figure is the median of six
-runs in alternating order on one CPU, with five samples of 100,000 requests
-per run. Differences under about 1 ns are within the noise between runs.
-
-| Compiled lookup | Before | SSE2 | AVX2 | AVX-512 |
-|---|---:|---:|---:|---:|
-| REST route, UUID id, `match_payload` | 54.8 | 44.0 | 43.2 | 42.3 |
-| REST route, UUID id, captures | 109.0 | 91.7 | 91.5 | 92.1 |
-| REST route, short id, `match_payload` | 49.5 | 45.3 | 45.1 | 44.3 |
-| REST route, short id, captures | 86.5 | 75.2 | 76.0 | 76.7 |
-| REST miss after the resource | 20.9 | 19.2 | 18.8 | 17.8 |
-| REST exact static hit | 8.4 | 8.5 | 8.4 | 8.2 |
-| One capture | 34.3 | 34.8 | 35.0 | 34.8 |
-| Two captures | 53.7 | 54.4 | 55.5 | 53.7 |
-| Encoded capture | 45.5 | 45.3 | 45.7 | 45.4 |
-| Encoded glob | 52.6 | 53.3 | 53.6 | 52.9 |
-| Early miss | 10.7 | 11.0 | 10.9 | 11.0 |
-| 24-byte compressed prefix | 5.6 | 6.0 | 5.8 | 5.9 |
-| 256-byte compressed prefix | 14.1 | 6.7 | 6.8 | 6.7 |
-| 256-byte indexed path | 44.8 | 34.3 | 34.1 | 34.3 |
-| Mixed traffic | 77.6 | 76.2 | 77.6 | 76.2 |
-
-Routes with long or several dynamic segments gain the most, because the
-scalar scanner's loop exits are hard to predict when segment lengths vary.
-The prefix cases disable the static index to isolate the trie. The wider
-tiers add little over SSE2 because most paths fit in a few 16-byte blocks.
-
 ### Shape tables
 
-The first design gained little on ARM64 (one capture: 28.9 ns on both sides)
+The first design used the index only to find the next slash during the trie
+walk. It gained little on ARM64 (one capture: 28.9 ns on both sides)
 because finding slashes was not what a lookup waits for. A walk from the root
 visits one node per segment, and each visit waits on the loads of the one
 before: routing the 9-byte `/users/42` took about 17 ns. With every boundary
@@ -419,7 +307,8 @@ Building a snapshot takes longer, and a large one retains more:
 Alternatives measured and not kept:
 
 - Using the index only to find the next slash during the walk. This was the
-  first design, and is what the x86-64 table above measures.
+  first design. AVX2 and AVX-512 added little over SSE2, because most paths
+  fit in a few 16-byte blocks.
 - Prefix jumps: a table of the static prefixes that end where a node has a
   dynamic child or a glob, so that one probe replaces the walk from the root
   to that node, with the indexed walk below it. Routes that start with a dynamic segment gained nothing, short and encoded
@@ -488,12 +377,12 @@ known. Live matches retain incremental growth because leaves can be shared and
 changed through the public route containers.
 
 Two follow-up candidates were measured and rejected. Keying the snapshot's
-`Hash` static index by path instead of `{method, path}` halves its entries, which
-keeps small route tables under Crystal's 16-entry linear-scan threshold and made
-every probe slower. (The later byte tables are a different structure: a table is
-selected by method and then probed by path, with no linear-scan threshold.) Splitting the snapshot node walk into the live matcher's
-`find_path`/`find_segment` shape was neutral overall, so the snapshot keeps its
-single walk.
+`Hash` static index by path instead of `{method, path}` halves its entries,
+which keeps small route tables under Crystal's 16-entry linear-scan threshold
+and made every probe slower. (The current byte table is a different structure:
+it folds the method into the hash and has no linear-scan threshold.) Splitting
+the snapshot node walk into the live matcher's `find_path`/`find_segment`
+shape was neutral overall, so the snapshot keeps its single walk.
 
 A shared empty hash or lazy `Match#params` would change mutable ownership or the
 aliasing of copied `Match` structs. The existing API retains a fresh hash; callers
